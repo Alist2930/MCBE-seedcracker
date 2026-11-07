@@ -6,7 +6,8 @@
     "salt": 10387312,
     "spacing": 34,
     "separation": 8,
-    "spread_type": "triangular"
+    "spread_type": "triangular",
+    "min_mc": 1.18
   },
   "mansion": {
     "name_zh": "林地府邸",
@@ -42,7 +43,8 @@
     "salt": 20083232,
     "spacing": 24,
     "separation": 8,
-    "spread_type": "triangular"
+    "spread_type": "triangular",
+    "min_mc": 1.18
   },
   "ocean_ruins": {
     "name_zh": "海底废墟",
@@ -51,7 +53,8 @@
     "salt": 14357621,
     "spacing": 20,
     "separation": 8,
-    "spread_type": "linear"
+    "spread_type": "linear",
+    "min_mc": 1.18
   },
   "shipwreck": {
     "name_zh": "沉船",
@@ -60,7 +63,8 @@
     "salt": 165745295,
     "spacing": 24,
     "separation": 4,
-    "spread_type": "linear"
+    "spread_type": "linear",
+    "min_mc": 1.18
   },
   "nether_complexes": {
     "name_zh": "下界要塞/堡垒遗迹",
@@ -69,7 +73,8 @@
     "salt": 30084232,
     "spacing": 30,
     "separation": 4,
-    "spread_type": "linear"
+    "spread_type": "linear",
+    "min_mc": 1.16
   },
   "desert_temple": {
     "name_zh": "沙漠神殿",
@@ -123,7 +128,8 @@
     "salt": 40552231,
     "spacing": 40,
     "separation": 15,
-    "spread_type": "linear"
+    "spread_type": "linear",
+    "min_mc": 1.16
   },
   "ruined_portal_nether": {
     "name_zh": "废弃传送门（下界）",
@@ -132,7 +138,8 @@
     "salt": 40552231,
     "spacing": 25,
     "separation": 10,
-    "spread_type": "linear"
+    "spread_type": "linear",
+    "min_mc": 1.16
   },
   "buried_treasure": {
     "name_zh": "埋藏的宝藏",
@@ -151,7 +158,8 @@
     "spacing": 34,
     "separation": 8,
     "spread_type": "linear",
-    "rng_type": "java_lcg"
+    "rng_type": "java_lcg",
+    "min_mc": 1.18
   },
   "trial_chamber": {
     "name_zh": "试炼密室",
@@ -161,7 +169,8 @@
     "spacing": 34,
     "separation": 12,
     "spread_type": "linear",
-    "rng_type": "java_lcg"
+    "rng_type": "java_lcg",
+    "min_mc": 1.18
   },
   "abandoned_camp": {
     "name_zh": "废弃营地",
@@ -171,7 +180,8 @@
     "spacing": 37,
     "separation": 8,
     "spread_type": "linear",
-    "rng_type": "java_lcg"
+    "rng_type": "java_lcg",
+    "min_mc": 1.18
   },
   "desert_well": {
     "name_zh": "沙漠水井",
@@ -180,7 +190,8 @@
     "special": true,
     "sp_type": 0,
     "salt": -1160484816,
-    "rarity": 500
+    "rarity": 500,
+    "min_mc": 1.13
   },
   "amethyst_geode": {
     "name_zh": "紫晶洞",
@@ -189,6 +200,73 @@
     "special": true,
     "sp_type": 1,
     "salt": 1974035328,
-    "rarity": 24
+    "rarity": 24,
+    "min_mc": 1.18
+  },
+  "mineshaft": {
+    "name_zh": "废弃矿井",
+    "name_en": "Mineshaft",
+    "id": 22,
+    "special": true,
+    "sp_type": 2,
+    "salt": 0,
+    "rarity": 250
+  },
+  "village_116": {
+    "name_zh": "村庄",
+    "name_en": "Village",
+    "id": 23,
+    "salt": 10387312,
+    "spacing": 27,
+    "separation": 10,
+    "spread_type": "triangular",
+    "min_mc": 1.11,
+    "max_mc": 1.17
+  },
+  "ocean_ruins_116": {
+    "name_zh": "海底废墟",
+    "name_en": "Ocean Ruins",
+    "id": 24,
+    "salt": 14357621,
+    "spacing": 12,
+    "separation": 7,
+    "spread_type": "triangular",
+    "min_mc": 1.11,
+    "max_mc": 1.17
+  },
+  "shipwreck_116": {
+    "name_zh": "沉船",
+    "name_en": "Shipwreck",
+    "id": 25,
+    "salt": 165745295,
+    "spacing": 10,
+    "separation": 5,
+    "spread_type": "triangular",
+    "min_mc": 1.11,
+    "max_mc": 1.17
+  },
+  "geode_117": {
+    "name_zh": "紫晶洞",
+    "name_en": "Amethyst Geode",
+    "id": 26,
+    "special": true,
+    "sp_type": 3,
+    "salt": 1974035328,
+    "rarity": 53,
+    "min_mc": 1.17,
+    "max_mc": 1.17
+  },
+  "fortress_114": {
+    "name_zh": "下界要塞",
+    "name_en": "Nether Fortress",
+    "id": 27,
+    "special": true,
+    "sp_type": 4,
+    "salt": 0,
+    "spacing": 16,
+    "separation": 8,
+    "gate_mod": 3,
+    "min_mc": 1.11,
+    "max_mc": 1.15
   }
 }

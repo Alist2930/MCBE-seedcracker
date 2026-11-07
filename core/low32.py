@@ -28,7 +28,35 @@ CONST_B = 4048968661
 # Only structures with complex generation rules need the grid; others use the exact
 # origin chunk (single offset repeated to fill the uniform NUM_OFFSETS slots).
 NUM_OFFSETS = 4
-FOUR_GRID_STRUCTURES = {"village", "igloo", "pillager_outpost", "ruined_portal_overworld", "ruined_portal_nether"}
+FOUR_GRID_STRUCTURES = {"village", "village_116", "igloo", "pillager_outpost", "ruined_portal_overworld", "ruined_portal_nether", "ancient_city"}
+
+# Version tiers for the low32 path. Legacy keys select version-specific
+# registry variants (1.16-1.17: village_116 / ocean_ruins_116 / shipwreck_116 /
+# geode_117; 1.14-1.15 and 1.11-1.13 additionally swap nether_complexes for
+# fortress_114) and produce 32-bit seeds directly; every other tier uses the
+# 1.18+ parameters.
+LEGACY_VERSION_TIERS = {
+    "1.16-1.17": (1.16, 1.17),
+    "1.14-1.15": (1.14, 1.15),
+    "1.11-1.13": (1.11, 1.13),
+}
+LEGACY_VERSION_KEY = "1.16-1.17"
+
+# Bidirectional mapping between modern (1.18+) and legacy (1.16-1.17)
+# parameter variants; display names are identical so frontends can swap
+# names transparently when the version tier changes.
+LEGACY_STRUCTURE_MAP = {
+    "village": "village_116",
+    "ocean_ruins": "ocean_ruins_116",
+    "shipwreck": "shipwreck_116",
+    "amethyst_geode": "geode_117",
+}
+MODERN_STRUCTURE_MAP = {v: k for k, v in LEGACY_STRUCTURE_MAP.items()}
+
+# Nether fortress: 1.11-1.15 uses the per-region legacy formula (fortress_114,
+# sp_type 4); 1.16+ uses the shared nether_complexes grid.
+FORTRESS_STRUCTURE_MAP = {"nether_complexes": "fortress_114"}
+FORTRESS_STRUCTURE_MAP_REVERSE = {"fortress_114": "nether_complexes"}
 
 # Sampling window (seeds) for the pre-check that estimates the total candidate
 # count before the full-range scan; skipped when the search range is smaller
@@ -53,13 +81,59 @@ def load_structure_registry():
     return _REGISTRY
 
 
-def _low32_structures():
-    """Split the registry into (regular, special) configs usable by the low32 path.
+def filter_registry_by_version(registry, version_key=None):
+    """Filter registry entries by MC version tier.
+
+    Entries carry optional min_mc/max_mc bounds (1.11-1.18); entries without
+    bounds exist in all versions. Legacy keys ("1.16-1.17" / "1.14-1.15" /
+    "1.11-1.13") keep only entries valid in that range; 1.18+ keys exclude
+    legacy-only variants (max_mc < 1.18).
+    """
+    if version_key in LEGACY_VERSION_TIERS:
+        lo, hi = LEGACY_VERSION_TIERS[version_key]
+        return {name: cfg for name, cfg in registry.items()
+                if (cfg.get("min_mc") is None or cfg.get("min_mc") <= hi)
+                and (cfg.get("max_mc") is None or cfg.get("max_mc") >= lo)}
+    return {name: cfg for name, cfg in registry.items()
+            if cfg.get("max_mc") is None or cfg.get("max_mc") >= 1.18}
+
+
+def normalize_targets_for_version(targets, version_key=None):
+    """Map structure names between modern and legacy parameter variants.
+
+    "1.16-1.17": village -> village_116 etc. (fortress keeps nether_complexes,
+    it already uses the modern shared grid there); "1.14-1.15" / "1.11-1.13":
+    same overworld mappings (same parameters since Bedrock 1.11) plus
+    nether_complexes -> fortress_114; 1.18+ tiers map the reverse way.
+    Names without a variant pass through unchanged.
+    """
+    if version_key in LEGACY_VERSION_TIERS:
+        if version_key == LEGACY_VERSION_KEY:
+            alias = dict(LEGACY_STRUCTURE_MAP)
+            alias.update(FORTRESS_STRUCTURE_MAP_REVERSE)
+        else:
+            alias = {k: v for k, v in LEGACY_STRUCTURE_MAP.items() if k != "amethyst_geode"}
+            alias.update(FORTRESS_STRUCTURE_MAP)
+    else:
+        alias = dict(MODERN_STRUCTURE_MAP)
+        alias.update(FORTRESS_STRUCTURE_MAP_REVERSE)
+    out = []
+    for t in targets:
+        t = dict(t)
+        name = t.get("structure")
+        if name in alias:
+            t["structure"] = alias[name]
+        out.append(t)
+    return out
+
+
+def _low32_structures(version_key=None):
+    """Split the version-filtered registry into (regular, special) configs.
 
     Java LCG structures are high32-only and excluded from both.
     """
     regular, special = {}, {}
-    for name, cfg in load_structure_registry().items():
+    for name, cfg in filter_registry_by_version(load_structure_registry(), version_key).items():
         if cfg.get("rng_type") == "java_lcg":
             continue
         if cfg.get("special"):
@@ -197,10 +271,11 @@ def test_sample_strictness(structure, config, x, z, num_test_seeds=100000, repor
 
 
 def test_special_strictness(sp_type, cx, cz, dx, dz, reporter=None):
-    """Test strictness of a special (decoration RNG) sample.
+    """Test strictness of a special (decoration/carver/fortress RNG) sample.
 
     Desert wells match only 1/128000 seeds, so they need a larger test
-    window (2^20) than regular structures; geodes (1/24) use 100000.
+    window (2^20) than regular structures; geodes (1/24) and legacy
+    fortresses (1/192) use 100000.
 
     Returns (matches, num_test_seeds).
     """
@@ -243,13 +318,17 @@ def test_special_strictness(sp_type, cx, cz, dx, dz, reporter=None):
         return 0, num_test_seeds
 
 
-def prepare_targets(targets, skip_strictness=False, reporter=None):
+def prepare_targets(targets, skip_strictness=False, reporter=None, version=None):
     """Validate targets, compute flattened cracking parameters and test strictness.
 
-    Returns a PreparedTargets with lists sorted strictest-first (linear group
-    before triangular group; special samples strictest first).
+    version selects the MC version tier (None = latest 1.18+ parameters;
+    "1.16-1.17" / "1.14-1.15" / "1.11-1.13" = legacy variants). Returns a
+    PreparedTargets with lists
+    sorted strictest-first (linear group before triangular group; special
+    samples strictest first).
     """
-    structure_configs, special_configs = _low32_structures()
+    structure_configs, special_configs = _low32_structures(version)
+    targets = normalize_targets_for_version(targets, version)
 
     # Validate all structure names first (regular + special)
     invalid_structures = []
@@ -375,19 +454,47 @@ def prepare_targets(targets, skip_strictness=False, reporter=None):
     prep.structure_info = [structure_info[i] for i in sorted_indices]
 
     # Special (decoration RNG) targets: sort strictest first (well 1/128000 before geode 1/24)
-    special_sorted = sorted(special_targets, key=lambda t: -special_configs[t["structure"]]["rarity"])
+    special_sorted = sorted(special_targets, key=lambda t: -special_configs[t["structure"]].get("rarity", 0))
+
+    if special_sorted and not skip_strictness and reporter:
+        reporter.info(f"Testing special sample strictness ({len(special_sorted)} samples):")
 
     for t in special_sorted:
         config = special_configs[t["structure"]]
         x, z = t["x"], t["z"]
         sp_type = config["sp_type"]
-        # Wells: /tp coordinates are the exact anchor -> chunk origin + (dx, dz);
-        # geodes: any block inside the geode -> origin chunk only, offsets unused
-        sp_cx, sp_cz = x >> 4, z >> 4
-        sp_dx, sp_dz = (x & 15, z & 15) if sp_type == 0 else (0, 0)
+        if sp_type == 4:
+            # Legacy nether fortress: /tp coordinates are the start block
+            # (anchor_chunk * 16 + 11); the anchor chunk is region * 16 + 4 + r
+            # with r in [0, 8). Inverse: anchor = (x - 11) >> 4 (floor division,
+            # matches negative coords), region = anchor >> 4, r = (anchor & 15) - 4.
+            # sp_cx carries the precomputed seed_base = regX ^ (regZ << 4).
+            acx, acz = (x - 11) >> 4, (z - 11) >> 4
+            reg_x, reg_z = acx >> 4, acz >> 4
+            seed_base = (reg_x ^ (reg_z << 4)) & 0xFFFFFFFF
+            sp_cx = seed_base - 0x100000000 if seed_base >= 0x80000000 else seed_base
+            sp_cz = 0
+            sp_dx, sp_dz = (acx & 15) - 4, (acz & 15) - 4
+            if not (0 <= sp_dx < 8 and 0 <= sp_dz < 8):
+                prep.has_zero_sample = True
+                if reporter:
+                    reporter.warn(
+                        f"Fortress sample at ({x}, {z}) is not aligned to the "
+                        f"chunk*16+11 start grid - it may be invalid, check coordinates/type!")
+        else:
+            # Wells: /tp coordinates are the exact anchor -> chunk origin + (dx, dz);
+            # geodes: any block inside the geode -> origin chunk only, offsets unused
+            sp_cx, sp_cz = x >> 4, z >> 4
+            sp_dx, sp_dz = (x & 15, z & 15) if sp_type == 0 else (0, 0)
 
         if not skip_strictness:
             matches, num_test = test_special_strictness(sp_type, sp_cx, sp_cz, sp_dx, sp_dz, reporter=reporter)
+            if reporter:
+                rate = matches / num_test * 100
+                label = {2: "carver", 4: "fortress"}.get(sp_type, "decoration")
+                reporter.detail(
+                    f"    {len(prep.special_info) + 1}. {config.get('name_en', t['structure'])} "
+                    f"at ({x}, {z}): {matches}/{num_test} matches ({rate:.4f}%) [{label}]")
             if matches == 0:
                 prep.has_zero_sample = True
                 if reporter:
@@ -527,58 +634,70 @@ def run_cpu(prep, search_start, search_end, num_processes, reporter=None, contro
 
 
 def estimate_candidate_count(prep, search_start, search_end, num_processes, reporter=None):
-    """Sampling pre-check: scan a small window with the CPU pool and extrapolate
+    """Sampling pre-check: scan a window with the CPU pool and extrapolate
     the total candidate count over the full range.
 
     Reuses crack_worker_cpu so the estimate includes the same per-structure
     offsets / 4-chunk grid logic as the real scan.
 
-    Returns (predicted, sampled_found, saturated): saturated is True when a
-    worker hit its 1000-result buffer cap, meaning the real count is far higher
-    than the extrapolation.
+    Up to 8 windows of SAMPLE_SEEDS are scanned (stopping early once >= 8
+    matches are found) so strict configs produce a meaningful estimate
+    instead of extrapolating one lucky match over the whole range. When the
+    search range is small enough, the estimate becomes an exact count.
+
+    Returns (predicted, sampled_found, saturated, sampled_span): saturated is
+    True when a worker hit its 1000-result buffer cap, meaning the real count
+    is far higher than the extrapolation.
     """
     total_span = search_end - search_start + 1
-    sample_span = min(total_span, SAMPLE_SEEDS)
-    sample_end_exclusive = search_start + sample_span
+    max_sample_span = min(total_span, SAMPLE_SEEDS * 8)
 
     pool = _make_pool(num_processes)
     sampled_found = 0
     saturated = False
+    sampled_span = 0
     try:
-        step_size = max(1, sample_span // 8)
-        processed = search_start
-        while processed < sample_end_exclusive and not saturated:
-            step_end = min(processed + step_size, sample_end_exclusive)
-            chunk = max(1, (step_end - processed) // num_processes)
+        while sampled_span < max_sample_span and not saturated and sampled_found < 8:
+            window = min(SAMPLE_SEEDS, max_sample_span - sampled_span)
+            window_start = search_start + sampled_span
+            window_end_exclusive = window_start + window
 
-            tasks = []
-            for i in range(num_processes):
-                s = processed + i * chunk
-                e = min(processed + (i + 1) * chunk, step_end) if i < num_processes - 1 else step_end
-                if s < e:
-                    tasks.append((s, e, prep.r_base, prep.ox, prep.oz, prep.offset_range, prep.spread_type,
-                                  prep.num_offsets, prep.sp_type, prep.sp_cx, prep.sp_cz, prep.sp_dx, prep.sp_dz))
+            step_size = max(1, window // 8)
+            processed = window_start
+            while processed < window_end_exclusive and not saturated:
+                step_end = min(processed + step_size, window_end_exclusive)
+                chunk = max(1, (step_end - processed) // num_processes)
 
-            for found in pool.map(crack_worker_cpu, tasks):
-                sampled_found += len(found)
-                if len(found) >= 1000:  # worker result buffer cap reached
-                    saturated = True
+                tasks = []
+                for i in range(num_processes):
+                    s = processed + i * chunk
+                    e = min(processed + (i + 1) * chunk, step_end) if i < num_processes - 1 else step_end
+                    if s < e:
+                        tasks.append((s, e, prep.r_base, prep.ox, prep.oz, prep.offset_range, prep.spread_type,
+                                      prep.num_offsets, prep.sp_type, prep.sp_cx, prep.sp_cz, prep.sp_dx, prep.sp_dz))
 
-            processed = step_end
+                for found in pool.map(crack_worker_cpu, tasks):
+                    sampled_found += len(found)
+                    if len(found) >= 1000:  # worker result buffer cap reached
+                        saturated = True
+
+                processed = step_end
+            sampled_span += window
     finally:
         pool.terminate()
         pool.join()
 
-    predicted = round(sampled_found * total_span / sample_span)
-    return predicted, sampled_found, saturated
+    predicted = round(sampled_found * total_span / sampled_span)
+    return predicted, sampled_found, saturated, sampled_span
 
 
 def run_gpu(prep, search_start, search_end, config, reporter=None, control=None):
     """Run crack using GPU (OpenCL) with batch processing.
 
     Returns (results, elapsed); elapsed is -1 on failure (caller decides on
-    CPU fallback). Honors control.should_stop() at batch boundaries only
-    (GPU pause is not supported).
+    CPU fallback). Honors control.should_stop() at batch boundaries; pause is
+    likewise honored between batches (the OpenCL call itself cannot be
+    interrupted, so a pause request waits for the current 1B-seed batch).
     """
     if control is None:
         control = Control()
@@ -640,6 +759,12 @@ def run_gpu(prep, search_start, search_end, config, reporter=None, control=None)
         stopped = False
 
         while processed <= search_end:
+            if control.should_stop():
+                stopped = True
+                break
+            # Pause between batches: the OpenCL call itself cannot be
+            # interrupted, so a pause request waits for the current batch.
+            control.wait_if_paused()
             if control.should_stop():
                 stopped = True
                 break
@@ -756,12 +881,14 @@ def resolve_processes(cfg, requested=None, reporter=None):
 
 
 def run_low32(cfg, targets, search_start, search_end, force_cpu=False, force_gpu=False,
-              requested_processes=None, reporter=None, control=None):
+              requested_processes=None, reporter=None, control=None, version=None):
     """High-level low32 orchestration shared by all frontends.
 
-    Resolves mode and process count, prepares targets (with strictness
-    testing), runs the candidate-count estimate and cracks. GPU failures fall
-    back to CPU when auto_fallback is enabled.
+    version selects the MC version tier (None = 1.18+; "1.16-1.17" /
+    "1.14-1.15" / "1.11-1.13" = legacy 32-bit-seed tiers). Resolves mode and
+    process count, prepares targets
+    (with strictness testing), runs the candidate-count estimate and cracks.
+    GPU failures fall back to CPU when auto_fallback is enabled.
 
     Returns (results, elapsed). Raises on invalid config/targets/libraries.
     """
@@ -774,8 +901,18 @@ def run_low32(cfg, targets, search_start, search_end, force_cpu=False, force_gpu
 
     # Initialize targets (skip strictness test if search range size < 100000)
     skip_strictness = (search_end - search_start < 100000)
-    prep = prepare_targets(targets, skip_strictness=skip_strictness, reporter=reporter)
+    prep = prepare_targets(targets, skip_strictness=skip_strictness, reporter=reporter, version=version)
     reporter.structure_info(prep.structure_info, prep.special_info)
+    # Unified text listing - identical lines in the CLI/Web/WinUI logs
+    reporter.info(f"Target structures ({len(prep.structure_info)}) [sorted: linear first]:")
+    for i, info in enumerate(prep.structure_info):
+        mode_str = "4-chunk grid" if info.get("grid") else "exact chunk"
+        reporter.detail(f"    {i + 1}. {info['name']} ({info['x']}, {info['z']}) [{info['spread_type']}, {mode_str}]")
+    if prep.special_info:
+        reporter.info(f"Special samples ({len(prep.special_info)}) [sorted: strictest first]:")
+        for i, info in enumerate(prep.special_info):
+            label = {2: "carver", 4: "fortress"}.get(info["sp_type"], "decoration")
+            reporter.detail(f"    {i + 1}. {info['name']} ({info['x']}, {info['z']}) [{label}]")
 
     # Determine compute mode and process count
     use_gpu, gpu_device = resolve_mode(cfg, force_cpu=force_cpu, force_gpu=force_gpu, reporter=reporter)
@@ -794,9 +931,12 @@ def run_low32(cfg, targets, search_start, search_end, force_cpu=False, force_gpu
     # Sampling pre-check: estimate the candidate count before the full scan
     if total_seeds > SAMPLE_SEEDS:
         try:
-            reporter.info(f"Estimating candidate count (sampling {SAMPLE_SEEDS:,} seeds)...")
-            predicted, sampled, saturated = estimate_candidate_count(prep, search_start, search_end, num_processes)
+            max_sample = min(total_seeds, SAMPLE_SEEDS * 8)
+            reporter.info(f"Estimating candidate count (sampling up to {max_sample:,} seeds)...")
+            predicted, sampled_matches, saturated, sampled = estimate_candidate_count(
+                prep, search_start, search_end, num_processes)
             reporter.estimation({'predicted': predicted, 'sampled': sampled,
+                                 'sampled_matches': sampled_matches,
                                  'saturated': saturated, 'has_zero_sample': prep.has_zero_sample})
         except Exception as e:
             reporter.warn(f"Candidate estimation skipped: {e}")

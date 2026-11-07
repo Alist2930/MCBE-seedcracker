@@ -55,19 +55,11 @@ class ConsoleReporter(Reporter):
         device = f"GPU ({info['gpu']})" if info['use_gpu'] else f"CPU ({info['cores']} cores)"
         print(f"[*] Compute device: {device}")
 
-    def structure_info(self, regular, special):
-        print(f"[*] Target structures ({len(regular)}) [sorted: linear first]:")
-        for i, info in enumerate(regular):
-            mode_str = "4-chunk grid" if info.get("grid") else "exact chunk"
-            print(f"    {i+1}. {info['name']} ({info['x']}, {info['z']}) [{info['spread_type']}, {mode_str}]")
-        if special:
-            print(f"[*] Special decoration samples ({len(special)}) [sorted: strictest first]:")
-            for i, info in enumerate(special):
-                sp_desc = "desert well (exact anchor)" if info["sp_type"] == 0 else "amethyst geode (1.18+)"
-                print(f"    {i+1}. {info['name']} ({info['x']}, {info['z']}) [{sp_desc}]")
-
     def estimation(self, est):
         predicted, sampled = est['predicted'], est['sampled']
+        matches = est.get('sampled_matches')
+        sampled_str = (f"{matches} match(es) in {sampled:,} sampled seeds"
+                       if matches is not None else f"sampled {sampled:,} seeds")
         if est['saturated']:
             print("[!] Estimated candidates: far more than 10,000 (sampling buffer saturated)")
             print("[!] Too few structures - many false positives are expected!")
@@ -76,13 +68,13 @@ class ConsoleReporter(Reporter):
                 print("[!] Estimated candidates: ~0 - some sample(s) matched 0 test seeds (possibly invalid), "
                       "no results expected - check sample coordinates/type!")
             else:
-                print(f"[*] Estimated candidates: ~0 (sampled {sampled:,} seeds)")
+                print(f"[*] Estimated candidates: ~0 ({sampled_str})")
                 print("[*] Samples are fine - expect only 0-1 candidates over the full range")
         elif predicted > 10000:
-            print(f"[!] Estimated candidates: ~{predicted:,} (sampled {sampled:,} seeds)")
+            print(f"[!] Estimated candidates: ~{predicted:,} ({sampled_str})")
             print("[!] Too few structures - many false positives are expected!")
         else:
-            print(f"[*] Estimated candidates: ~{predicted:,} (sampled {sampled:,} seeds)")
+            print(f"[*] Estimated candidates: ~{predicted:,} ({sampled_str})")
 
 
 def init_found_seeds_file(search_start, search_end):
@@ -107,6 +99,11 @@ def main():
     parser.add_argument("--cpu", action="store_true", help="Force CPU mode")
     parser.add_argument("--gpu", action="store_true", help="Force GPU mode")
     parser.add_argument("--processes", type=int, default=None, help="Number of CPU processes (only for CPU mode)")
+    parser.add_argument("--mc-version",
+                        choices=["1.18+", "1.16-1.17", "1.14-1.15", "1.11-1.13"], default=None,
+                        help="MC version tier: 1.18+ (default, 64-bit seeds) or a legacy "
+                             "32-bit-seed tier (1.16-1.17 / 1.14-1.15 / 1.11-1.13). "
+                             "Overrides the 'mc_version' value in config.json")
     args = parser.parse_args()
 
     # Load configuration
@@ -136,14 +133,20 @@ def main():
 
     total_seeds = search_end - search_start + 1
     print(f"\n[*] Mode: {'Test' if test_mode else 'Full'}")
+    mc_version = args.mc_version or cfg.get('mc_version') or '1.18+'
+    print(f"[*] MC version tier: {mc_version}")
     print(f"[*] Search range: {search_start:,} ~ {search_end:,} ({total_seeds:,} seeds)")
+    legacy = mc_version in ("1.16-1.17", "1.14-1.15", "1.11-1.13")
+    if legacy:
+        print(f"[*] {mc_version}: found values are complete seeds (no high32 step needed)")
 
     reporter = ConsoleReporter(found_seeds_file)
     try:
         all_results, elapsed = run_low32(cfg, cfg.get('targets', []), search_start, search_end,
                                          force_cpu=args.cpu, force_gpu=args.gpu,
                                          requested_processes=args.processes,
-                                         reporter=reporter, control=Control())
+                                         reporter=reporter, control=Control(),
+                                         version=mc_version)
     except (ValueError, RuntimeError) as e:
         print(f"\n[!] Error: {e}")
         sys.exit(1)
@@ -154,7 +157,10 @@ def main():
     print(f"[*] Results saved to: {found_seeds_file}")
 
     for seed in all_results:
-        print(f"    Low 32-bit: {seed} (0x{seed:08X})")
+        if legacy:
+            print(f"    Seed: {seed} (0x{seed:08X})")
+        else:
+            print(f"    Low 32-bit: {seed} (0x{seed:08X})")
 
 
 if __name__ == "__main__":

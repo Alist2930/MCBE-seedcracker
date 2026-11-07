@@ -138,12 +138,14 @@ class LanguageManager:
                 "range_out_of_bounds": "值必须在 0 到 4294967295 之间！",
                 "low32_running": "低32位破解正在进行中！",
                 "high32_running": "高32位破解正在进行中！",
-                
+                "structures_not_available": "以下结构在 MC {0} 中不可用：\n{1}",
+
                 # 状态消息
                 "ready": "就绪",
                 "cracking": "破解中...",
                 "cracking_started": "开始破解...",
                 "cracking_paused": "已暂停",
+                "pausing": "暂停中...",
                 "cracking_resumed": "继续破解...",
                 "resuming_progress": "恢复进度中...",
                 "progress_restored": "进度已恢复",
@@ -162,7 +164,7 @@ class LanguageManager:
                 "clear_structures": "确定要清空所有建筑吗？",
                 "clear_biomes": "确定要清空所有群系吗？",
                 "continue_cracking": "继续破解",
-                "progress_detected": "检测到未完成的破解进度，是否继续？\n选择'No'将从头开始。",
+                "progress_detected": "检测到未完成的破解进度，是否继续？\n选择'Yes'从中断处继续，'No'从头开始，'Cancel'取消。",
                 
                 # 版本兼容性
                 "version_compatibility_warning": "版本兼容性警告",
@@ -211,6 +213,7 @@ class LanguageManager:
                 "lcg_phase2_no_candidates": "Java LCG 阶段未找到候选值，请检查坐标或改用纯群系破解",
                 "lcg_phase3_start": "阶段3: 群系验证 48-63 位 (每个候选 2^16)...",
                 "lcg_no_lcg_using_biome_only": "未提供 Java LCG 结构，使用纯群系破解 (2^32 范围)",
+                "lcg_pause_unavailable": "Java LCG 模式不支持暂停（仅可停止/重启）",
                 "estimate_sampling": "正在采样估算候选数（采样 {0} 个种子）...",
                 "estimate_ok": "预计候选数约为 {0}",
                 "estimate_zero": "预计候选数约为 0：样本正常，全范围预计仅 0~1 个候选",
@@ -351,12 +354,14 @@ class LanguageManager:
                 "range_out_of_bounds": "Value must be between 0 and 4294967295!",
                 "low32_running": "Low 32-bit cracking is running!",
                 "high32_running": "High 32-bit cracking is running!",
-                
+                "structures_not_available": "The following structures are not available in MC {0}:\n{1}",
+
                 # Status Messages
                 "ready": "Ready",
                 "cracking": "Cracking...",
                 "cracking_started": "Cracking started...",
                 "cracking_paused": "Paused",
+                "pausing": "Pausing...",
                 "cracking_resumed": "Resumed...",
                 "resuming_progress": "Resuming progress...",
                 "progress_restored": "Progress restored",
@@ -375,7 +380,7 @@ class LanguageManager:
                 "clear_structures": "Are you sure you want to clear all structures?",
                 "clear_biomes": "Are you sure you want to clear all biomes?",
                 "continue_cracking": "Continue Cracking",
-                "progress_detected": "Unfinished cracking progress detected. Continue?\nSelect 'No' to start from the beginning.",
+                "progress_detected": "Unfinished cracking progress detected. Continue?\n'Yes' to resume, 'No' to start over, 'Cancel' to abort.",
                 
                 # Version Compatibility
                 "version_compatibility_warning": "Version Compatibility Warning",
@@ -424,6 +429,7 @@ class LanguageManager:
                 "lcg_phase2_no_candidates": "Java LCG phase found no candidates, check coords or use biome-only",
                 "lcg_phase3_start": "Phase 3: Biome verify bits 48-63 (2^16 per candidate)...",
                 "lcg_no_lcg_using_biome_only": "No Java LCG structures provided, using biome-only (2^32 range)",
+                "lcg_pause_unavailable": "Java LCG mode cannot be paused (stop/restart only)",
                 "estimate_sampling": "Estimating candidate count (sampling {0} seeds)...",
                 "estimate_ok": "Estimated candidates: ~{0}",
                 "estimate_zero": "Estimated candidates: ~0 - samples are fine, expect only 0-1 candidates over the full range",

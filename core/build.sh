@@ -164,6 +164,9 @@ fi
 echo "  - native/${LIB_HIGH32}"
 echo "  - native/crack_low32.cl (OpenCL kernel)"
 echo ""
+# CLI usage hint only makes sense when the cli/ package is present
+# (web/gui-only distributions ship without it)
+if [ -f "../cli/low32.py" ]; then
 echo "Usage (from the repository root):"
 echo "  python cli/low32.py --test"
 echo "  python cli/high32.py --test"
@@ -172,3 +175,4 @@ echo "GPU acceleration:"
 echo "  Auto-detect: python cli/low32.py"
 echo "  Force CPU:   python cli/low32.py --cpu"
 echo "  Force GPU:   python cli/low32.py --gpu"
+fi

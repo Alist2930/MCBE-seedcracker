@@ -114,7 +114,10 @@ if exist native\%LIB_OPENCL% echo   - native\%LIB_OPENCL% (GPU version)
 echo   - native\%LIB_HIGH32%
 echo   - native\crack_low32.cl (OpenCL kernel)
 echo.
-echo Usage (from the repository root):
+REM CLI usage hint only makes sense when the cli\ package is present
+REM (web/gui-only distributions ship without it)
+if exist "%~dp0..\cli\low32.py" (
+echo Usage (from the repository root^):
 echo   python cli\low32.py --test
 echo   python cli\high32.py --test
 echo.
@@ -122,3 +125,4 @@ echo GPU acceleration:
 echo   Auto-detect: python cli\low32.py
 echo   Force CPU:   python cli\low32.py --cpu
 echo   Force GPU:   python cli\low32.py --gpu
+)

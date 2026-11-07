@@ -101,18 +101,22 @@ class WorkerBridge(Reporter):
         self.worker.compute_device_info.emit(device_str)
 
     def structure_info(self, regular, special):
-        # Simplified JSON for the UI: "(x, z) -> structure name (spread_type)",
-        # localized names; special samples carry the "decoration" marker
+        # Simplified JSON for the UI: "(x, z) -> structure name (label)",
+        # localized names; labels match the core log lines: regular entries
+        # show "spread_type, grid mode", special samples show "decoration"
+        # (decoration RNG) or "carver" (carver RNG, e.g. mineshaft).
         zh = (lang_manager.language == "zh_CN")
         order_info = []
         for d in regular:
             name = d.get("name_zh", d["name"]) if zh else d["name"]
+            mode_str = "4-chunk grid" if d.get("grid") else "exact chunk"
             order_info.append({"x": d["x"], "z": d["z"], "name": name,
-                               "spread_type": d["spread_type"]})
+                               "spread_type": f"{d['spread_type']}, {mode_str}"})
         for d in special:
             name = d.get("name_zh", d["name"]) if zh else d["name"]
+            label = "carver" if d.get("sp_type") == 2 else "decoration"
             order_info.append({"x": d["x"], "z": d["z"], "name": name,
-                               "spread_type": "decoration"})
+                               "spread_type": label})
         self.worker.structure_info_updated.emit(json.dumps(order_info))
 
     def estimation(self, est):
@@ -141,7 +145,8 @@ class Low32Worker(QThread):
     structure_info_updated = pyqtSignal(str)  # Signal for structure sorting info
     estimate_hint_updated = pyqtSignal(str)  # Signal for candidate-count estimate hint
 
-    def __init__(self, structures, start=0, end=4294967295, test_mode=False, force_gpu=None, process_count=None):
+    def __init__(self, structures, start=0, end=4294967295, test_mode=False, force_gpu=None, process_count=None,
+                 mc_version=None):
         super().__init__()
         self.structures = structures
         self.start_value = start
@@ -150,6 +155,7 @@ class Low32Worker(QThread):
         self.test_mode = test_mode
         self.force_gpu = force_gpu  # None=auto, True=force GPU, False=force CPU
         self.user_process_count = process_count  # User-specified process count
+        self.mc_version = mc_version  # None = 1.18+; "1.16-1.17" = legacy tier
         self.results = []
 
         if test_mode:
@@ -185,13 +191,16 @@ class Low32Worker(QThread):
                 force_cpu=(self.force_gpu is False),
                 force_gpu=(self.force_gpu is True),
                 requested_processes=self.user_process_count,
-                reporter=self._bridge, control=self.control)
+                reporter=self._bridge, control=self.control,
+                version=self.mc_version)
             self.results = results
 
             if not self.stop_event.is_set():
                 print(f"[COMPLETE] Finished! Found {len(results)} seeds")
                 self.finished.emit(results)
             else:
+                # This line may appear while a NEWER worker is already running
+                # if this worker was stopped via "restart" earlier
                 print(f"[STOPPED] Worker stopped by user")
         except Exception as e:
             traceback.print_exc()
@@ -206,6 +215,7 @@ class Low32Worker(QThread):
             "start_value": self.start_value,
             "end_value": self.end_value,
             "test_mode": self.test_mode,
+            "mc_version": self.mc_version,
             "structures": self.structures,
             "results": self.results,
             "timestamp": time.time()
@@ -226,6 +236,10 @@ class Low32Worker(QThread):
 
     def stop(self):
         self.stop_event.set()
+        # Diagnostic: log where the stop came from ([STOPPED] is printed by
+        # run() when this worker exits, which may lag behind the request)
+        print("[LOW32 STOP] stop() requested from:")
+        traceback.print_stack()
         if self._bridge is not None:
             print(f"[LOW32 STOP] Saved progress before stopping: {self._bridge.last_current:,}")
             self.save_progress(self._bridge.last_current)

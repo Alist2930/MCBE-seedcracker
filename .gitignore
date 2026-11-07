@@ -67,6 +67,14 @@ core/native/*
 # CLI runtime output
 **/found_seeds*.txt
 
+# Web runtime artifacts (task store, node_modules). The prebuilt frontend
+# bundle (web/frontend/dist) stays tracked so the web release zip works
+# right after clone without a Node toolchain - same policy as core/native.
+web/*
+# web/data/
+# web/frontend/node_modules/
+# !web/frontend/dist/
+
 # Docs are local-only except the README template toolchain (source of the
 # 6 READMEs). Nested rules: docs/* would otherwise block re-inclusion of the
 # subdirectory, and the sub-level whitelist keeps legacy one-off scripts and

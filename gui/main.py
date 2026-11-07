@@ -21,7 +21,7 @@ def main():
     app = QApplication(sys.argv)
     
     app.setApplicationName("MCBE Seed Cracker")
-    app.setApplicationVersion("1.4.1")
+    app.setApplicationVersion("1.5.0")
     app.setOrganizationName("MCBE Seed Cracker")
     
     config_manager = ConfigManager()

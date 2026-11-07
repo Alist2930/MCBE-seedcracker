@@ -77,6 +77,9 @@ class ConsoleReporter(Reporter):
 
     def estimation(self, est):
         predicted, sampled = est['predicted'], est['sampled']
+        matches = est.get('sampled_matches')
+        sampled_str = (f"{matches} match(es) in {sampled:,} sampled high32 values"
+                       if matches is not None else f"sampled {sampled:,} high32 values")
         if est['saturated']:
             _print("[!] Estimated candidates: far more than 10,000 (sampling buffer saturated)")
             _print("[!] Too few biome samples - many false positives are expected!")
@@ -85,13 +88,13 @@ class ConsoleReporter(Reporter):
                 _print("[!] Estimated candidates: ~0 - some sample(s) matched 0/100000 (possibly invalid), "
                        "no results expected - check sample coordinates/type!")
             else:
-                _print(f"[*] Estimated candidates: ~0 (sampled {sampled:,} high32 values)")
+                _print(f"[*] Estimated candidates: ~0 ({sampled_str})")
                 _print("[*] Samples are fine - expect only 0-1 candidates over the full range")
         elif predicted > 10000:
-            _print(f"[!] Estimated candidates: ~{predicted:,} (sampled {sampled:,} high32 values)")
+            _print(f"[!] Estimated candidates: ~{predicted:,} ({sampled_str})")
             _print("[!] Too few biome samples - many false positives are expected!")
         else:
-            _print(f"[*] Estimated candidates: ~{predicted:,} (sampled {sampled:,} high32 values)")
+            _print(f"[*] Estimated candidates: ~{predicted:,} ({sampled_str})")
 
     low32 = 0  # set by main() for seed display
 

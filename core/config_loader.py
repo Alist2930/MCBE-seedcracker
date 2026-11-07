@@ -101,6 +101,7 @@ def load_config(config_dir=None):
             "start": 0,
             "end": 4294967295,
             "use_gpu": True,
+            "mc_version": "1.18+",
             "targets": [
                 {"structure": "swamp_hut", "x": 2136, "z": -1176},
                 {"structure": "jungle_temple", "x": -360, "z": -248},
@@ -142,6 +143,13 @@ def validate_low32_config(config):
         ValueError: If validation fails
     """
     UINT32_MAX = 4294967295
+
+    # Optional MC version tier: 1.18+ (default, 64-bit seeds) or a legacy
+    # 32-bit-seed tier (1.16-1.17 / 1.14-1.15 / 1.11-1.13)
+    mc_version = config.get('mc_version', '1.18+')
+    if mc_version not in ('1.18+', '1.16-1.17', '1.14-1.15', '1.11-1.13'):
+        raise ValueError(
+            "Configuration error: 'mc_version' must be '1.18+', '1.16-1.17', '1.14-1.15' or '1.11-1.13'")
 
     # Validate targets
     targets = config.get('targets', [])
@@ -212,6 +220,7 @@ def get_low32_config(config_dir=None):
         'auto_fallback': True,
         'seeds_per_thread': 256,
         'max_results': 10000,
+        'mc_version': '1.18+',  # or '1.16-1.17' / '1.14-1.15' / '1.11-1.13' (legacy 32-bit seeds)
         'targets': [
             {"structure": "swamp_hut", "x": 2136, "z": -1176},
             {"structure": "jungle_temple", "x": -360, "z": -248},

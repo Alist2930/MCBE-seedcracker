@@ -10,6 +10,7 @@ native library, reads config.json or starts a pool. All events are emitted
 through a Reporter (see core.reporter); pause/stop is honored via Control.
 """
 import ctypes
+import collections
 import time
 import json
 import signal
@@ -63,6 +64,9 @@ VERSION_BIOMES = {
 SIGNED64_MAX = 9223372036854775807
 UINT64_MAX = 18446744073709551615
 
+MC_1_13 = 16  # Java 1.13 (biome approximation for legacy Bedrock 1.11-1.13)
+MC_1_14 = 17  # Java 1.14 (biome approximation for legacy Bedrock 1.14-1.15)
+MC_1_15 = 18  # Java 1.15
 MC_1_18 = 22
 MC_1_19 = 24
 MC_1_20 = 25
@@ -83,6 +87,12 @@ VERSION_MAP = {
     "1.20.0-51": MC_1_20,
     "1.19": MC_1_19,
     "1.18": MC_1_18,
+    # Legacy tiers: the low32 path returns complete 32-bit seeds for these, so
+    # the high32 path is normally not invoked; entries kept for biome-gating
+    # support (Java 1.15 layers approximate Bedrock 1.11-1.15 biomes).
+    "1.15": MC_1_15,
+    "1.14": MC_1_14,
+    "1.13": MC_1_13,
 }
 
 # Batch size for multiprocessing
@@ -247,7 +257,7 @@ def test_sample_strictness(sample, low32, mc_version, num_test_seeds=100000):
     return found
 
 
-def sort_samples_by_strictness(samples, low32, mc_version, num_test_seeds=100000):
+def sort_samples_by_strictness(samples, low32, mc_version, num_test_seeds=100000, control=None):
     """
     Sort samples by empirical strictness (fewest matches first = rarest first).
     Tests each sample independently against num_test_seeds high32 candidates.
@@ -257,6 +267,12 @@ def sort_samples_by_strictness(samples, low32, mc_version, num_test_seeds=100000
     """
     strictness_scores = []
     for sample in samples:
+        if control is not None:
+            control.wait_if_paused()
+            if control.should_stop():
+                # Stop honored: sorting is moot for a stopped run, hand back
+                # the original order so callers still get a consistent prep.
+                return list(samples), []
         matches = test_sample_strictness(sample, low32, mc_version, num_test_seeds)
         strictness_scores.append(matches)
 
@@ -284,7 +300,7 @@ def check_biome_version(samples, mc_version_str):
     Sample format: (x, z, y, biome_id) or legacy (x, z, biome_id)
     """
     # Version order for comparison (use small versions)
-    version_order = ['1.18', '1.19', '1.20.0-51', '1.20.60-81', '1.21-1.21.40', '1.21.50', '1.21.60-26.23', '26.30-26.40', '26.50']
+    version_order = ['1.13', '1.14', '1.15', '1.18', '1.19', '1.20.0-51', '1.20.60-81', '1.21-1.21.40', '1.21.50', '1.21.60-26.23', '26.30-26.40', '26.50']
     mc_idx = version_order.index(mc_version_str) if mc_version_str in version_order else len(version_order) - 1
     warnings = []
 
@@ -482,43 +498,59 @@ def crack_high16_java_lcg(low32, lcg_structures, search_start=0, search_end=0xFF
     return candidates
 
 
-def estimate_candidate_count_high32(search_start, total_span, sorted_samples, low32, mc_version, num_processes):
-    """Sampling pre-check for biome-only mode: scan a small high32 window with the
-    same worker as the real scan (crack_batch_soa) and extrapolate the candidate
-    count over the full range.
+def estimate_candidate_count_high32(search_start, total_span, sorted_samples, low32, mc_version, num_processes, control=None):
+    """Sampling pre-check for biome-only mode: scan high32 windows with the
+    same worker as the real scan (crack_batch_soa) and extrapolate the
+    candidate count over the full range.
 
-    Returns (predicted, sampled_found, saturated): saturated is True when a
-    worker hit its MAX_RESULTS buffer cap, meaning the real count is far higher
-    than the extrapolation.
+    Up to 8 windows of SAMPLE_SEEDS_HIGH are scanned (stopping early once
+    >= 8 matches are found) so strict sample sets produce a meaningful
+    estimate instead of extrapolating one lucky match over the whole range.
+    When the search range is small enough, the estimate becomes an exact
+    count.
+
+    Returns (predicted, sampled_found, saturated, sampled_span): saturated is
+    True when a worker hit its MAX_RESULTS buffer cap, meaning the real count
+    is far higher than the extrapolation.
     """
-    sample_span = min(total_span, SAMPLE_SEEDS_HIGH)
-    sample_end_exclusive = search_start + sample_span
+    max_sample_span = min(total_span, SAMPLE_SEEDS_HIGH * 8)
 
     pool = mp.get_context('spawn').Pool(num_processes, initializer=_worker_init)
     sampled_found = 0
     saturated = False
+    sampled_span = 0
     try:
-        chunk = max(1, sample_span // num_processes)
-        pos = search_start
-        while pos < sample_end_exclusive and not saturated:
-            tasks = []
-            for i in range(num_processes):
-                s = pos + i * chunk
-                e = min(pos + (i + 1) * chunk, sample_end_exclusive) if i < num_processes - 1 else sample_end_exclusive
-                if s < e:
-                    tasks.append((s, e, low32, sorted_samples, 0, mc_version))
-            if tasks:
-                for found in pool.map(crack_batch_soa, tasks):
-                    sampled_found += len(found)
-                    if len(found) >= MAX_RESULTS:  # worker result buffer cap reached
-                        saturated = True
-            pos += chunk * num_processes
+        while sampled_span < max_sample_span and not saturated and sampled_found < 8:
+            window = min(SAMPLE_SEEDS_HIGH, max_sample_span - sampled_span)
+            window_start = search_start + sampled_span
+            window_end_exclusive = window_start + window
+
+            chunk = max(1, window // num_processes)
+            pos = window_start
+            while pos < window_end_exclusive and not saturated:
+                if control is not None:
+                    control.wait_if_paused()
+                    if control.should_stop():
+                        return 0, sampled_found, saturated, sampled_span
+                tasks = []
+                for i in range(num_processes):
+                    s = pos + i * chunk
+                    e = min(pos + (i + 1) * chunk, window_end_exclusive) if i < num_processes - 1 else window_end_exclusive
+                    if s < e:
+                        tasks.append((s, e, low32, sorted_samples, 0, mc_version))
+                if tasks:
+                    for found in pool.map(crack_batch_soa, tasks):
+                        sampled_found += len(found)
+                        if len(found) >= MAX_RESULTS:  # worker result buffer cap reached
+                            saturated = True
+                pos += chunk * num_processes
+            sampled_span += window
     finally:
         pool.terminate()
         pool.join()
 
-    predicted = round(sampled_found * total_span / sample_span)
-    return predicted, sampled_found, saturated
+    predicted = round(sampled_found * total_span / sampled_span)
+    return predicted, sampled_found, saturated, sampled_span
 
 
 def resolve_processes_high32(cfg, requested=None, reporter=None):
@@ -553,7 +585,7 @@ class PreparedSamples:
     has_zero_sample: bool = False
 
 
-def prepare_samples(samples, low32, mc_version_str, mc_version, skip_strictness=False, reporter=None):
+def prepare_samples(samples, low32, mc_version_str, mc_version, skip_strictness=False, reporter=None, control=None):
     """Sort biome samples by strictness and build display info.
 
     Returns PreparedSamples. Emits strictness details and the sample listing
@@ -576,7 +608,7 @@ def prepare_samples(samples, low32, mc_version_str, mc_version, skip_strictness=
     else:
         # Sort by empirical strictness (fewest matches = rarest = first)
         reporter.info(f"Testing biome sample strictness (0-{num_test_seeds:,} high32 seeds)...")
-        prep.samples, prep.scores = sort_samples_by_strictness(samples, low32, mc_version, num_test_seeds=num_test_seeds)
+        prep.samples, prep.scores = sort_samples_by_strictness(samples, low32, mc_version, num_test_seeds=num_test_seeds, control=control)
 
         reporter.info("Biome samples (sorted by strictness, rarest first):")
         for i, (sample, score) in enumerate(zip(prep.samples, prep.scores)):
@@ -619,6 +651,12 @@ def run_cpu(prep, low32, mc_version, search_start, search_end, num_processes, re
     start_time = time.time()
     total_done = 0
     batch_size = BATCH_SIZE
+    # Rolling-window speed + smoothed ETA (same as LCG phase 3). The
+    # cumulative average swings when worker scheduling is uneven, and any
+    # paused time permanently diluted it (ETA jumped to hours after resume).
+    SPEED_WINDOW = 30.0
+    speed_hist = collections.deque([(start_time, 0)], maxlen=4096)
+    smoothed_eta = None
 
     pool = mp.get_context('spawn').Pool(num_processes, initializer=_worker_init)
     reporter.info(f"Initializing {num_processes} worker processes (using spawn)...")
@@ -626,7 +664,14 @@ def run_cpu(prep, low32, mc_version, search_start, search_end, num_processes, re
 
     try:
         for batch_start in range(search_start, search_end_exclusive, batch_size * num_processes):
+            was_paused = control.pause_event is not None \
+                and control.pause_event.is_set()
             control.wait_if_paused()
+            if was_paused:
+                # Paused time must not count against speed: restart the
+                # window from the resume point.
+                speed_hist.clear()
+                speed_hist.append((time.time(), total_done))
             if control.should_stop():
                 break
             batch_end = min(batch_start + batch_size * num_processes, search_end_exclusive)
@@ -648,10 +693,26 @@ def run_cpu(prep, low32, mc_version, search_start, search_end, num_processes, re
                         reporter.result(seed)
 
             total_done = batch_end - search_start
-            elapsed = time.time() - start_time
-            speed = total_done / elapsed if elapsed > 0 else 0
-            eta = (total_search - total_done) / speed if speed > 0 else 0
-            reporter.progress(total_done, total_search, speed, eta, found=found_count)
+            # Rolling-window speed: reference the oldest sample inside the
+            # window (falls back to the cumulative average when the window
+            # spans less than one batch). Ref lookup BEFORE appending so dt
+            # is never zero.
+            now = time.time()
+            ref_t, ref_d = speed_hist[0]
+            for t, d in reversed(speed_hist):
+                if now - t <= SPEED_WINDOW:
+                    ref_t, ref_d = t, d
+                else:
+                    break
+            speed_hist.append((now, total_done))
+            dt = now - ref_t
+            speed = (total_done - ref_d) / dt if dt > 0 else 0.0
+            if speed > 0:
+                raw_eta = (total_search - total_done) / speed
+                smoothed_eta = raw_eta if smoothed_eta is None \
+                    else smoothed_eta * 0.6 + raw_eta * 0.4
+            reporter.progress(total_done, total_search, speed, smoothed_eta,
+                              found=found_count)
     finally:
         pool.terminate()
         pool.join()
@@ -717,30 +778,67 @@ def run_lcg(prep, low32, lcg_structures, search_start, search_end, num_processes
     pool = mp.get_context('spawn').Pool(num_processes, initializer=_worker_init)
     reporter.info("Workers initialized! Starting biome verify...")
 
-    tasks = [(h, low32, min_u, max_u, prep.samples, mc_version)
-             for (h, min_u, max_u, _rs) in valid_candidates]
+    # Split each candidate into sub-ranges so a stop request is honored within
+    # seconds: crack_batch_lcg_phase3 is one blocking DLL call per task and a
+    # full candidate (up to 2^16 uppers) can take minutes on its own.
+    SUB_UPPERS = 4096
+    tasks = []
+    task_meta = []  # (candidate_index, lo, hi) per task, for progress notes
+    for idx, (h, min_u, max_u, _rs) in enumerate(valid_candidates):
+        lo = min_u
+        while lo <= max_u:
+            hi = min(lo + SUB_UPPERS - 1, max_u)
+            tasks.append((h, low32, lo, hi, prep.samples, mc_version))
+            task_meta.append((idx, lo, hi))
+            lo = hi + 1
 
     all_results = []
     found_count = 0
     done_uppers = 0
     start_time = time.time()
+    # Per-candidate verify cost varies wildly (some h16 candidates fail
+    # fast, others take minutes), so a cumulative average makes the ETA
+    # jump from seconds to hours mid-run. Use a rolling-window speed plus
+    # a smoothed ETA instead.
+    SPEED_WINDOW = 30.0
+    speed_hist = collections.deque([(start_time, 0)], maxlen=4096)
+    smoothed_eta = None
 
     try:
         for i, results in enumerate(pool.imap(crack_batch_lcg_phase3, tasks)):
-            h16, min_upper, max_upper, range_size = valid_candidates[i]
-            done_uppers += range_size
+            if control.should_stop():
+                break
+            cand_idx, lo, hi = task_meta[i]
+            done_uppers += hi - lo + 1
 
             for seed in results:
                 all_results.append(seed)
                 found_count += 1
                 reporter.result(seed)
 
-            # Progress with speed and ETA (same style as the normal path)
-            elapsed = time.time() - start_time
-            speed = done_uppers / elapsed if elapsed > 0 else 0
-            eta = (total_uppers - done_uppers) / speed if speed > 0 else 0
-            note = f"Candidate {i+1}/{len(valid_candidates)}"
-            reporter.progress(done_uppers, total_uppers, speed, eta, found=found_count, note=note)
+            # Rolling-window speed: compare against the oldest sample still
+            # inside the window (falls back to cumulative average when the
+            # window spans less than one candidate). Look up the reference
+            # BEFORE appending the current sample so dt is never zero.
+            now = time.time()
+            ref_t, ref_d = speed_hist[0]
+            for t, d in reversed(speed_hist):
+                if now - t <= SPEED_WINDOW:
+                    ref_t, ref_d = t, d
+                else:
+                    break
+            speed_hist.append((now, done_uppers))
+            dt = now - ref_t
+            speed = (done_uppers - ref_d) / dt if dt > 0 else 0.0
+            if speed > 0:
+                raw_eta = (total_uppers - done_uppers) / speed
+                # Exponential smoothing keeps the displayed ETA stable while
+                # still converging on the real value.
+                smoothed_eta = raw_eta if smoothed_eta is None \
+                    else smoothed_eta * 0.6 + raw_eta * 0.4
+            note = f"Candidate {cand_idx + 1}/{len(valid_candidates)}"
+            reporter.progress(done_uppers, total_uppers, speed, smoothed_eta,
+                              found=found_count, note=note)
     finally:
         pool.terminate()
         pool.join()
@@ -797,7 +895,7 @@ def run_high32(cfg, samples, low32, mc_version_str, search_start, search_end,
     # Skip strictness test if search range size < 100000 (test would be redundant)
     skip_strictness = (search_end - search_start < 100000)
     prep = prepare_samples(samples, low32, mc_version_str, mc_version,
-                           skip_strictness=skip_strictness, reporter=reporter)
+                           skip_strictness=skip_strictness, reporter=reporter, control=control)
 
     # ===== Java LCG phase 2+3 (if structures provided) =====
     if lcg_structures:
@@ -808,11 +906,14 @@ def run_high32(cfg, samples, low32, mc_version_str, search_start, search_end,
     total_span = search_end - search_start + 1
     if total_span > SAMPLE_SEEDS_HIGH:
         try:
-            reporter.info(f"Estimating candidate count (sampling {SAMPLE_SEEDS_HIGH:,} high32 values)...")
-            predicted, sampled, saturated = estimate_candidate_count_high32(
-                search_start, total_span, prep.samples, low32, mc_version, num_processes)
-            reporter.estimation({'predicted': predicted, 'sampled': sampled,
-                                 'saturated': saturated, 'has_zero_sample': prep.has_zero_sample})
+            max_sample = min(total_span, SAMPLE_SEEDS_HIGH * 8)
+            reporter.info(f"Estimating candidate count (sampling up to {max_sample:,} high32 values)...")
+            predicted, sampled_matches, saturated, sampled = estimate_candidate_count_high32(
+                search_start, total_span, prep.samples, low32, mc_version, num_processes, control=control)
+            if not control.should_stop():
+                reporter.estimation({'predicted': predicted, 'sampled': sampled,
+                                     'sampled_matches': sampled_matches,
+                                     'saturated': saturated, 'has_zero_sample': prep.has_zero_sample})
         except Exception as e:
             reporter.warn(f"Candidate estimation skipped: {e}")
 

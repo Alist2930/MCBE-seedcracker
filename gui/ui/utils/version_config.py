@@ -77,6 +77,76 @@ WINUI_VERSION_OPTIONS = [
     {"text_zh": "1.18", "text_en": "1.18", "data": "1.18", "type": "bedrock"},
 ]
 
+# ==================== Low32 Version Tiers ====================
+
+# Version tier selector for the low32 (structure) tab. Legacy tiers select
+# version-specific structure parameters (1.16-1.17: village_116 /
+# ocean_ruins_116 / shipwreck_116 / geode_117; 1.14-1.15 and 1.11-1.13
+# additionally swap nether_complexes for fortress_114) and yield complete
+# 32-bit seeds directly.
+LOW32_VERSION_TIERS = {
+    "1.16-1.17": (1.16, 1.17),
+    "1.14-1.15": (1.14, 1.15),
+    "1.11-1.13": (1.11, 1.13),
+}
+
+LOW32_VERSION_OPTIONS = [
+    {"text_zh": "1.18+", "text_en": "1.18+", "data": "1.18+"},
+    {"text_zh": "1.16-1.17", "text_en": "1.16-1.17", "data": "1.16-1.17"},
+    {"text_zh": "1.14-1.15", "text_en": "1.14-1.15", "data": "1.14-1.15"},
+    {"text_zh": "1.11-1.13", "text_en": "1.11-1.13", "data": "1.11-1.13"},
+]
+
+LOW32_VERSION_DEFAULT = "1.18+"
+
+# Legacy-only structure names that map to their modern icon/color variants
+LEGACY_STRUCTURE_ALIASES = {
+    "village_116": "village",
+    "ocean_ruins_116": "ocean_ruins",
+    "shipwreck_116": "shipwreck",
+    "geode_117": "amethyst_geode",
+}
+
+# Reverse mapping (modern -> legacy), for switching down to the 1.16-1.17 tier
+MODERN_TO_LEGACY_ALIASES = {v: k for k, v in LEGACY_STRUCTURE_ALIASES.items()}
+
+# Nether fortress variants: fortress_114 (1.11-1.15) and nether_complexes
+# (1.16+) share the same display name, so tier switches swap them invisibly
+FORTRESS_ALIASES_UP = {"fortress_114": "nether_complexes"}
+FORTRESS_ALIASES_DOWN = {"nether_complexes": "fortress_114"}
+
+
+def get_switch_aliases(version_key):
+    """Aliases to apply to sample names when switching INTO version_key.
+
+    Display names are identical so the swap is invisible to the user.
+    """
+    if version_key == "1.16-1.17":
+        return {**MODERN_TO_LEGACY_ALIASES, **FORTRESS_ALIASES_UP}
+    if version_key in ("1.14-1.15", "1.11-1.13"):
+        # Village / ocean ruins / shipwreck use the same 1.16-1.17 parameters
+        # since Bedrock 1.11 (village rework, Update Aquatic); no geodes yet
+        aliases = {k: v for k, v in MODERN_TO_LEGACY_ALIASES.items() if k != "amethyst_geode"}
+        aliases.update(FORTRESS_ALIASES_DOWN)
+        return aliases
+    return {**LEGACY_STRUCTURE_ALIASES, **FORTRESS_ALIASES_UP}
+
+
+def structure_supported(cfg, version_key):
+    """Check whether a structures.json entry applies to the given version tier.
+
+    Entries carry optional min_mc/max_mc bounds; entries without bounds exist
+    in all versions. Mirrors core.low32.filter_registry_by_version.
+    """
+    if cfg.get("rng_type") == "java_lcg":
+        # Java LCG structures are high32-only (1.18+ tabs)
+        return version_key not in LOW32_VERSION_TIERS
+    if version_key in LOW32_VERSION_TIERS:
+        lo, hi = LOW32_VERSION_TIERS[version_key]
+        return (cfg.get("min_mc") is None or cfg.get("min_mc") <= hi) and \
+               (cfg.get("max_mc") is None or cfg.get("max_mc") >= lo)
+    return cfg.get("max_mc") is None or cfg.get("max_mc") >= 1.18
+
 def get_cubiomes_version(bedrock_version_key):
     """Get cubiomes version code"""
     mapping = BEDROCK_VERSION_MAP.get(bedrock_version_key)

@@ -10,6 +10,7 @@ their own implementations:
 - Reporter/Control instances never cross the multiprocessing boundary; only
   the parent process calls them while aggregating worker results.
 """
+import threading
 import time
 
 
@@ -60,13 +61,25 @@ class Control:
     def __init__(self, stop_event=None, pause_event=None):
         self.stop_event = stop_event
         self.pause_event = pause_event
+        # Set while a wait_if_paused() caller is actually blocked in the pause
+        # spin; lets frontends distinguish "pause requested" from "paused".
+        self._paused = threading.Event()
 
     def should_stop(self):
         return self.stop_event is not None and self.stop_event.is_set()
 
+    def is_paused(self):
+        return self._paused.is_set()
+
     def wait_if_paused(self):
-        # Spin-wait while paused; keep it responsive so stop() is honored
-        while self.pause_event is not None and self.pause_event.is_set():
-            if self.should_stop():
-                return
-            time.sleep(0.1)
+        if self.pause_event is None or not self.pause_event.is_set():
+            return
+        self._paused.set()
+        try:
+            # Spin-wait while paused; keep it responsive so stop() is honored
+            while self.pause_event.is_set():
+                if self.should_stop():
+                    return
+                time.sleep(0.1)
+        finally:
+            self._paused.clear()

@@ -684,10 +684,11 @@ EXPORT int crack_low32_grid_opencl(
 
 /**
  * Main crack function using OpenCL with grid offset support AND special
- * decoration structures (desert well / amethyst geode).
+ * structures (desert well / amethyst geode / mineshaft).
  * num_structures may be 0 (special-only scan).
- * sp_type[i]: 0 = desert well, 1 = amethyst geode; sp_* arrays are
- * [num_special]. Wells should be listed before geodes (stricter).
+ * sp_type[i]: 0 = desert well, 1 = amethyst geode (1.18+), 2 = mineshaft,
+ * 3 = amethyst geode (1.17); sp_* arrays
+ * are [num_special]. Wells should be listed before geodes (stricter).
  * Returns the number of matching seeds, or -1 on invalid input / OpenCL error.
  */
 EXPORT int crack_low32_grid_special_opencl(

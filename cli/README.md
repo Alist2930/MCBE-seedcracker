@@ -39,7 +39,7 @@ MCBEseedcracker/
 - **OS**: Windows 10+ / Linux (x86_64, aarch64) / macOS 10.15+
 - **Python**: 3.6+
 - **Toolchain** (only for optional compilation): MinGW-w64 GCC (Windows) or GCC/Clang (Linux/macOS); OpenCL SDK optional for GPU acceleration
-- **Game Version**: 1.18/1.19/1.20/1.21/26.XX (sub-version support)
+- **Game Version**: 1.18/1.19/1.20/1.21/26.XX (sub-version support; legacy 1.11-1.17 also supported)
 
 ---
 
@@ -116,6 +116,47 @@ Edit the `low32` section in `config.json`:
 | `processes`        | CPU process count (null: auto-detect all cores)   |
 | `targets`          | Target structure list (recommended: 5 structures) |
 
+#### Special Structure Generation & Cracking
+
+Three structures do not use the region-grid scheme above: **Desert Well**, **Amethyst Geode** and **Abandoned Mineshaft**. They are generated per chunk with their own RNG derived from the world seed and chunk coordinates — and all of them depend only on the **low 32 bits** of the world seed (`setSeed` truncates to uint32), so they are checked directly in the low 32-bit phase.
+
+All three first draw two values from the world seed itself:
+
+```
+a = temper(MT(world_seed) out0) >> 1,  b = temper(MT(world_seed) out1) >> 1
+```
+
+**Desert Well** (decoration RNG, salt -1160484816):
+
+```
+ds = ((cx*(a|1) + cz*(b|1)) ^ world_seed)
+ds = ((ds>>2) + (ds<<6) + salt - 1640531527) ^ ds
+MT(ds): nextInt(500)==0 required (1/500 chance);
+        first nextInt(16) = dz, second nextInt(16) = dx
+Well block position: (cx*16+dx, cz*16+dz)
+```
+
+**Amethyst Geode** (decoration RNG, salt 1974035328, 1.17+):
+
+```
+Same decoration seed as above; MT(ds): nextInt(rarity)==0 required
+rarity = 24 for 1.18+, 53 for 1.17.x
+Position fixed within the chunk: (cx*16+4, cz*16+4)
+```
+
+**Abandoned Mineshaft** (carver RNG):
+
+```
+carver = (cx*a) ^ (cz*b) ^ world_seed
+MT(carver): skip 1 output; nextFloat() < 0.004 (~1/250 chance);
+            nextInt(80) < max(|cx|, |cz|)
+The anchor is the start-room chunk (the viewer icon sits at cx*16+8)
+```
+
+**How they are cracked**: during the low 32-bit enumeration (0 - 2³²-1), each candidate seed only needs the first two MT19937 outputs plus a few early values of the derived state. A partial state initialization (a few hundred steps instead of the full 624-word setup) makes these checks nearly as fast as ordinary structure checks. Mineshaft has the lowest per-sample hit rate (~1/250) but the long `nextInt(80)` range filter keeps false positives manageable.
+
+---
+
 #### Supported Structures
 
 | Name                    | Description               | Spread Type               |
@@ -124,7 +165,7 @@ Edit the `low32` section in `config.json`:
 | mansion                 | Woodland Mansion          | triangular                |
 | end_city                | End City                  | triangular                |
 | ocean_monument          | Ocean Monument            | triangular                |
-| ancient_city            | Ancient City              | triangular                |
+| ancient_city            | Ancient City              | triangular (4-chunk grid) |
 | buried_treasure         | Buried Treasure           | triangular                |
 | pillager_outpost        | Pillager Outpost          | triangular (4-chunk grid) |
 | ocean_ruins             | Ocean Ruins               | **linear**                |
@@ -138,14 +179,15 @@ Edit the `low32` section in `config.json`:
 | ruined_portal_nether    | Ruined Portal (Nether)    | **linear** (4-chunk grid) |
 | desert_well             | Desert Well               | **special**               |
 | amethyst_geode          | Amethyst Geode            | **special**               |
+| mineshaft               | Abandoned Mineshaft       | **special**               |
 
-> **Tip**: Prioritize **linear** type structures (Desert Temple, Witch Hut, Jungle Temple, Shipwreck). Linear types require less computation and crack faster. Structures with complex generation rules (Village, Igloo, Pillager Outpost, Ruined Portal) may appear offset by one chunk in-game — the 4-chunk grid automatically handles this, so they are safe to use.
+> **Tip**: Prioritize **linear** type structures (Desert Temple, Witch Hut, Jungle Temple, Shipwreck). Linear types require less computation and crack faster. Structures with complex generation rules (Village, Igloo, Ancient City, Pillager Outpost, Ruined Portal) may appear offset by one chunk in-game — the 4-chunk grid automatically handles this, so they are safe to use.
 >
 > **Why the 4-chunk grid**: These structures consist of building pieces spanning multiple chunks, so the position observed in-game may lie in a chunk adjacent to the true origin chunk (the chunk from which generation is seeded) — the origin chunk cannot be determined from the coordinates alone. For each input coordinate, the cracker automatically tests all 4 possible origin chunks (the input chunk plus its 3 neighbors); a match on any one counts as a valid sample.
 >
 > **Note**: Trail Ruins, Trial Chamber, and Abandoned Camp use the Java LCG random number generator and are used as optional acceleration in the **high 32-bit cracking** phase. They are listed in the [Java LCG Structures](#java-lcg-structures-optional-acceleration) section.
 >
-> **Special structures**: **Desert Well** and **Amethyst Geode** use the per-chunk decoration RNG (pure low 32-bit constraints, crackable directly in the low 32-bit phase).
+> **Special structures**: **Desert Well** and **Amethyst Geode** use the per-chunk decoration RNG; **Abandoned Mineshaft** uses the per-chunk carver RNG — all pure low 32-bit constraints, crackable directly in the low 32-bit phase. See [Special Structure Generation & Cracking](#special-structure-generation--cracking) for details.
 
 > ⚠️ **About Buried Treasure**: Although the parameters are correct, due to extremely high generation density (spacing=4 chunks), using it alone tends to produce many candidate seeds. Testing with 4 buried treasure samples yielded 400 candidate seeds in the 0-10000 seed range. Recommended only as a supplement when other structure samples are insufficient, or for verification purposes.
 
@@ -155,77 +197,80 @@ Edit the `low32` section in `config.json`:
 
 - **Desert Temple**: Chunk containing the center position
 
-  ![Desert Temple Chunk Location](../assets/imgs/desert_temple.png)
+  ![Desert Temple Chunk Location](assets/pics/desert_temple.png)
 
 - **Ocean Monument**: Chunk containing the center position
 
-  ![Ocean Monument Chunk Location](../assets/imgs/ocean_monument.jpg)
+  ![Ocean Monument Chunk Location](assets/pics/ocean_monument.png)
 
-- **Witch Hut**: Chunk with the largest building area
+- **Swamp Hut**: Chunk where the structure covers the largest chunk area
 
-  ![Witch Hut Chunk Location](../assets/imgs/swamp_hut.png)
+  ![Swamp Hut Chunk Location](assets/pics/swamp_hut.png)
 
-- **Jungle Temple**: Chunk with the largest building area
+- **Jungle Temple**: Chunk where the structure covers the largest chunk area
 
-  ![Jungle Temple Chunk Location](../assets/imgs/jungle_temple.png)
+  ![Jungle Temple Chunk Location](assets/pics/jungle_temple.png)
 
-- **End City**: Chunk with the largest shulker box structure area at entrance
+- **End City**: Chunk where the entrance shulker square structure covers the largest chunk area
 
-  ![End City Chunk Location](../assets/imgs/end_city.png)
+  ![End City Chunk Location](assets/pics/end_city.png)
 
-- **Shipwreck**: For complete ships, use the bow chunk (bow is roughly at the chunk boundary); for incomplete ships, use the chunk with the largest ship area
+- **Shipwreck**: For a complete shipwreck, take the chunk containing the bow (the bow is the end that just touches a chunk boundary); for an incomplete shipwreck, take the chunk where the ship covers the largest chunk area
 
   Complete shipwreck:
 
-  ![Complete Shipwreck Chunk Location](../assets/imgs/shipwreck_complete.png)
+  ![Complete Shipwreck Chunk Location](assets/pics/shipwreck_complete.png)
 
   Incomplete shipwreck:
 
-  ![Incomplete Shipwreck Chunk Location](../assets/imgs/shipwreck_incomplete.png)
+  ![Incomplete Shipwreck Chunk Location](assets/pics/shipwreck_incomplete.png)
 
-- **Ocean Ruins**: For single ruins, use the chunk with the largest ruins area; for ruins groups, use the chunk with the largest area of the middle ruins
+- **Ocean Ruins**: For a single ruin, take the chunk where it covers the largest chunk area; for a ruin group, take the chunk where the middle ruin covers the largest chunk area
 
-  Single ocean ruins:
+  Single ocean ruin:
 
-  ![Single Ocean Ruins Chunk Location](../assets/imgs/ocean_ruins.png)
+  ![Single Ocean Ruin Chunk Location](assets/pics/single_ocean_ruins.png)
 
   Ocean ruins group:
 
-  ![Ocean Ruins Group Chunk Location](../assets/imgs/ocean_ruins_group.png)
+  ![Ocean Ruins Group Chunk Location](assets/pics/ocean_ruins_group.png)
 
-- **Village**: (chunk location method to be added)
+- **Village**: Chunk containing the bell closest to the center of the whole building
 
-  ![Village Chunk Location](../assets/imgs/village.png)
+  ![Village Chunk Location](assets/pics/village.png)
 
-- **Igloo**: (chunk location method to be added)
+- **Igloo**: Chunk where the structure covers the largest chunk area
 
-  ![Igloo Chunk Location](../assets/imgs/igloo.png)
+  ![Igloo Chunk Location](assets/pics/igloo.png)
 
-- **Pillager Outpost**: (chunk location method to be added)
+- **Pillager Outpost**: Chunk where the tower structure covers the largest chunk area
 
-  ![Pillager Outpost Chunk Location](../assets/imgs/pillager_outpost.png)
+  ![Pillager Outpost Chunk Location](assets/pics/pillager_outpost.png)
 
-- **Woodland Mansion**: (chunk location method to be added)
+- **Woodland Mansion**: Chunk where the fence containing the "second-floor stairs" covers the largest area
 
-  ![Woodland Mansion Chunk Location](../assets/imgs/mansion.png)
+  ![Woodland Mansion Chunk Location](assets/pics/mansion.png)
 
-- **Ruined Portal**: (chunk location method to be added)
+- **Ruined Portal**: Chunk where the structure covers the largest chunk area
 
-  ![Ruined Portal Chunk Location](../assets/imgs/ruined_portal.png)
+  ![Ruined Portal Chunk Location](assets/pics/ruined_portal.png)
 
-- **Ancient City**: (chunk location method to be added)
+- **Ancient City**: The two chunks containing the reinforced deepslate portal
 
-  ![Ancient City Chunk Location](../assets/imgs/ancient_city.png)
+  ![Ancient City Chunk Location](assets/pics/ancient_city.png)
 
-- **Desert Well**: (chunk location method to be added)
+- **Desert Well**: Chunk where the structure covers the largest chunk area
 
-  ![Desert Well Chunk Location](../assets/imgs/desert_well.png)
+  ![Desert Well Chunk Location](assets/pics/desert_well.png)
 
-- **Amethyst Geode**: (chunk location method to be added)
+- **Amethyst Geode**: Chunk where the structure covers the largest chunk area
 
-  ![Amethyst Geode Chunk Location](../assets/imgs/amethyst_geode.png)
+  ![Amethyst Geode Chunk Location](assets/pics/amethyst_geode.png)
+
+- **Mineshaft**: (chunk location method to be added)
 
 ---
+
 
 ### High 32-bit Cracking
 
@@ -358,19 +403,25 @@ This is dramatically faster than the default full brute force over bits 32-47.
 
 **Chunk Location Method:**
 
-Same as regular structures, enter a position within the chunk where the structure is located (see [Structure Chunk Location Method](#structure-chunk-location-method)). The specific chunk determination methods for the three structures (with screenshots) will be added later:
+Same as regular structures, enter a position within the chunk where the structure is located (see [Structure Chunk Location Method](#structure-chunk-location-method)). The specific chunk determination methods:
 
-- **Trail Ruins**: (chunk location method to be added)
+- **Trail Ruins**: Chunk where the exposed surface part covers the largest chunk area
 
-  ![Trail Ruins Chunk Location](../assets/imgs/trail_ruins.png)
+  ![Trail Ruins Chunk Location](assets/pics/trail_ruins.png)
 
-- **Trial Chamber**: (chunk location method to be added)
+- **Trial Chamber**: Chunk containing either of the following two types of spots
 
-  ![Trial Chamber Chunk Location](../assets/imgs/trial_chamber.png)
+  Spot type 1:
 
-- **Abandoned Camp**: (chunk location method to be added)
+  ![Trial Chamber Spot 1 Chunk Location](assets/pics/trial_chamber_1.png)
 
-  ![Abandoned Camp Chunk Location](../assets/imgs/abandoned_camp.png)
+  Spot type 2:
+
+  ![Trial Chamber Spot 2 Chunk Location](assets/pics/trial_chamber_2.png)
+
+- **Abandoned Camp**: Chunk where the structure covers the largest chunk area
+
+  ![Abandoned Camp Chunk Location](assets/pics/abandoned_camp.png)
 
 ---
 

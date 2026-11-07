@@ -7,13 +7,16 @@ from PyQt5.QtWidgets import (
     QListWidget, QListWidgetItem, QComboBox, QFileDialog,
     QApplication, QTabWidget
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from ui.widgets.structure_list_widget import StructureListWidget
 from ui.widgets.biome_list_widget import BiomeListWidget
 from ui.widgets.progress_widget import ProgressWidget
 from ui.utils.config_manager import ConfigManager, get_base_path
 from ui.utils.language_manager import lang_manager
-from ui.utils.version_config import WINUI_VERSION_OPTIONS, get_cubiomes_version, get_version_warning
+from ui.utils.version_config import (WINUI_VERSION_OPTIONS, LOW32_VERSION_OPTIONS,
+                                     LOW32_VERSION_DEFAULT, get_cubiomes_version,
+                                     get_version_warning, structure_supported,
+                                     get_switch_aliases)
 from ui.workers.low32_worker import Low32Worker
 from ui.workers.high32_worker import High32Worker
 import json
@@ -27,6 +30,9 @@ class MainWindow(QMainWindow):
         self.config_manager = ConfigManager()
         self.low32_worker = None
         self.high32_worker = None
+        self.using_lcg = False
+        self._pause_poll = None  # QTimer: waits until the core reports paused
+        self._low32_pause_poll = None  # Same transition watcher for the low32 tab
         self.low32_results = []
         self.high32_results = []
         
@@ -103,7 +109,22 @@ class MainWindow(QMainWindow):
     def create_low32_panel(self):
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        
+
+        # Version tier selector: filters the structure list and picks the
+        # registry variants (1.16-1.17 structures use legacy parameters and
+        # yield complete 32-bit seeds directly)
+        version_layout = QFormLayout()
+        self.low32_version_combo = QComboBox()
+        for opt in LOW32_VERSION_OPTIONS:
+            text = opt["text_zh"] if lang_manager.language == "zh_CN" else opt["text_en"]
+            self.low32_version_combo.addItem(text, opt["data"])
+        idx = self.low32_version_combo.findData(LOW32_VERSION_DEFAULT)
+        if idx >= 0:
+            self.low32_version_combo.setCurrentIndex(idx)
+        self.low32_version_combo.currentIndexChanged.connect(self.on_low32_version_changed)
+        version_layout.addRow(lang_manager.get("mc_version"), self.low32_version_combo)
+        layout.addLayout(version_layout)
+
         self.structure_list = StructureListWidget(rng_type_filter="mt19937")
         layout.addWidget(self.structure_list)
         
@@ -333,12 +354,62 @@ class MainWindow(QMainWindow):
         self.about_action.triggered.connect(self.show_about)
         self.help_menu.addAction(self.about_action)
     
+    def on_low32_version_changed(self):
+        new_key = self.low32_version_combo.currentData()
+        old_key = self.structure_list.version_key or LOW32_VERSION_DEFAULT
+        if new_key == old_key:
+            return
+
+        # Auto-map structure names between modern and legacy variants
+        # (village <-> village_116, nether_complexes <-> fortress_114, etc.);
+        # display names are identical
+        alias = get_switch_aliases(new_key)
+        mapped = [dict(s) for s in self.structure_list.structures]
+        for s in mapped:
+            if s["type"] in alias:
+                s["type"] = alias[s["type"]]
+
+        # Structures with no variant in the new tier block the switch
+        # (same warning + rollback flow as the high32 biome check)
+        unsupported = []
+        for s in mapped:
+            cfg = self.structure_list.raw_structure_data.get(s["type"], {})
+            if not structure_supported(cfg, new_key):
+                label = cfg.get("name_zh") if lang_manager.language == "zh_CN" else cfg.get("name_en")
+                label = label or s["type"]
+                if label not in unsupported:
+                    unsupported.append(label)
+
+        if unsupported:
+            QMessageBox.critical(
+                self,
+                lang_manager.get("version_compatibility_warning"),
+                lang_manager.get("structures_not_available").format(
+                    new_key, "\n".join(unsupported)) + "\n\n" +
+                ("请先删除不兼容的结构，或选择更高的版本。" if lang_manager.language == "zh_CN"
+                 else "Please remove incompatible structures first, or select a higher version."),
+                QMessageBox.Ok)
+            # Restore to previous version
+            self.low32_version_combo.blockSignals(True)
+            prev_index = self.low32_version_combo.findData(old_key)
+            if prev_index >= 0:
+                self.low32_version_combo.setCurrentIndex(prev_index)
+            self.low32_version_combo.blockSignals(False)
+            return
+
+        # Switch passes: refresh dialog options for the new tier FIRST
+        # (update_table resolves display names via structure_data), then
+        # apply the mapped names and redraw
+        self.structure_list.set_version(new_key)
+        self.structure_list.structures = mapped
+        self.structure_list.update_table()
+
     def start_low32_cracking(self):
-        if self.high32_worker and self.high32_worker.isRunning() and not self.high32_worker.is_paused:
+        if self.high32_worker and self.high32_worker.isRunning():
             QMessageBox.warning(self, lang_manager.get("warning"), lang_manager.get("high32_running_stop_first"))
             return
-        
-        if self.low32_worker and self.low32_worker.isRunning() and not self.low32_worker.is_paused:
+
+        if self.low32_worker and self.low32_worker.isRunning():
             QMessageBox.warning(self, lang_manager.get("warning"), lang_manager.get("low32_running"))
             return
         
@@ -371,11 +442,7 @@ class MainWindow(QMainWindow):
         progress_file = os.path.join(get_base_path(), "progress_low32.json")
         if os.path.exists(progress_file):
             print(f"[UI] Found progress file: {progress_file}")
-            reply = QMessageBox.question(
-                self, lang_manager.get("continue_cracking"),
-                lang_manager.get("progress_detected"),
-                QMessageBox.Yes | QMessageBox.No
-            )
+            reply = self._ask_progress_dialog()
             if reply == QMessageBox.Yes:
                 try:
                     with open(progress_file, 'r', encoding='utf-8') as f:
@@ -405,10 +472,14 @@ class MainWindow(QMainWindow):
                     self.low32_status_label.setText(lang_manager.get("resume_from_progress_percent").format(progress))
                 except Exception as e:
                     print(f"[UI ERROR] Failed to load progress: {e}")
-            else:
+            elif reply == QMessageBox.No:
                 print(f"[UI] User chose to start from beginning, removing progress file")
                 if os.path.exists(progress_file):
                     os.remove(progress_file)
+            else:
+                # Cancel / window close: abort the start entirely
+                print(f"[UI] User cancelled, not starting")
+                return
         
         self.structure_list.set_enabled(False)
         self.set_low32_settings_enabled(False)
@@ -423,7 +494,8 @@ class MainWindow(QMainWindow):
         # Get user-specified process count
         process_count = self.low32_process_count_input.value()
 
-        self.low32_worker = Low32Worker(structures, start, end, process_count=process_count)
+        self.low32_worker = Low32Worker(structures, start, end, process_count=process_count,
+                                        mc_version=self.low32_version_combo.currentData())
         self.low32_worker.original_start_value = original_start
         self.low32_worker.progress_updated.connect(self.update_low32_progress)
         self.low32_worker.found_seed.connect(self.add_low32_result)
@@ -441,16 +513,62 @@ class MainWindow(QMainWindow):
             text = self.pause_low32_btn.text()
             if text == lang_manager.get("pause"):
                 self.low32_worker.pause()
-                self.pause_low32_btn.setText(lang_manager.get("continue"))
-                self.start_high32_btn.setEnabled(True)
-                self.restart_high32_btn.setEnabled(True)
-                self.low32_status_label.setText(lang_manager.get("cracking_paused"))
+                # The core only pauses at its next checkpoint (the current
+                # batch must finish first; a 1B-seed GPU batch can take a
+                # while), so show an in-between state until the core reports
+                # it is paused.
+                self.pause_low32_btn.setText(lang_manager.get("pausing"))
+                if self._low32_pause_poll is None:
+                    self._low32_pause_poll = QTimer(self)
+                    self._low32_pause_poll.timeout.connect(self._poll_low32_pause)
+                self._low32_pause_poll.start(150)
             else:
+                self._stop_low32_pause_poll()
                 self.low32_worker.resume()
                 self.pause_low32_btn.setText(lang_manager.get("pause"))
                 self.start_high32_btn.setEnabled(False)
                 self.restart_high32_btn.setEnabled(False)
                 self.low32_status_label.setText(lang_manager.get("cracking_resumed"))
+
+    def _poll_low32_pause(self):
+        # Safety net: any state reset that changes the button text ends polling
+        if self.pause_low32_btn.text() != lang_manager.get("pausing"):
+            self._stop_low32_pause_poll()
+            return
+        worker = self.low32_worker
+        if worker is None or worker.stop_event.is_set():
+            self._stop_low32_pause_poll()
+            return
+        if worker.control.is_paused():
+            # Pause took effect in the core: show "continue" and unlock high32
+            self._stop_low32_pause_poll()
+            self.pause_low32_btn.setText(lang_manager.get("continue"))
+            self.start_high32_btn.setEnabled(True)
+            self.restart_high32_btn.setEnabled(True)
+            self.low32_status_label.setText(lang_manager.get("cracking_paused"))
+
+    def _stop_low32_pause_poll(self):
+        if self._low32_pause_poll is not None:
+            self._low32_pause_poll.stop()
+
+    def _ask_progress_dialog(self):
+        """Ask how to handle an existing progress file.
+
+        Returns QMessageBox.Yes (resume) / No (start over) / Cancel. The
+        dialog's window-close button and Esc map to Cancel, so closing the
+        dialog aborts the start instead of cracking from the beginning.
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(lang_manager.get("continue_cracking"))
+        box.setText(lang_manager.get("progress_detected"))
+        box.addButton(QMessageBox.Yes)
+        box.addButton(QMessageBox.No)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)  # X / Esc = cancel, not "start over"
+        box.exec_()
+        return box.result()
     
     def restart_low32_cracking(self):
         reply = QMessageBox.question(
@@ -460,10 +578,18 @@ class MainWindow(QMainWindow):
         )
         if reply == QMessageBox.Yes:
             print(f"[UI] Restarting low32 cracking...")
+            self._stop_low32_pause_poll()
             
             if self.low32_worker:
                 print(f"[UI] Stopping worker...")
                 self.low32_worker.stop()
+                # Detach stale signals: the QThread may linger until the core
+                # notices the stop request (current CPU batch can take a while),
+                # and its events must not repopulate the freshly reset UI.
+                try:
+                    self.low32_worker.disconnect()
+                except TypeError:
+                    pass
                 self.low32_worker.wait(1000)
                 self.low32_worker = None
                 print(f"[UI] Worker stopped and cleared")
@@ -491,11 +617,11 @@ class MainWindow(QMainWindow):
             print(f"[UI] Restart complete")
     
     def start_high32_cracking(self):
-        if self.low32_worker and self.low32_worker.isRunning() and not self.low32_worker.is_paused:
-            QMessageBox.warning(self, lang_manager.get("warning"), lang_manager.get("low32_running_stop_first"))
+        if self.low32_worker and self.low32_worker.isRunning():
+            QMessageBox.warning(self, lang_manager.get("warning"), lang_manager.get("low32_running"))
             return
-        
-        if self.high32_worker and self.high32_worker.isRunning() and not self.high32_worker.is_paused:
+
+        if self.high32_worker and self.high32_worker.isRunning():
             QMessageBox.warning(self, lang_manager.get("warning"), lang_manager.get("high32_running"))
             return
         
@@ -540,11 +666,7 @@ class MainWindow(QMainWindow):
 
         if os.path.exists(progress_file):
             print(f"[UI] Found high32 progress file: {progress_file}")
-            reply = QMessageBox.question(
-                self, lang_manager.get("continue_cracking"),
-                lang_manager.get("progress_detected"),
-                QMessageBox.Yes | QMessageBox.No
-            )
+            reply = self._ask_progress_dialog()
             if reply == QMessageBox.Yes:
                 try:
                     with open(progress_file, 'r', encoding='utf-8') as f:
@@ -573,29 +695,42 @@ class MainWindow(QMainWindow):
                     self.high32_status_label.setText(lang_manager.get("resume_from_progress_percent").format(progress))
                 except Exception as e:
                     print(f"[UI ERROR] Failed to load high32 progress: {e}")
-            else:
+            elif reply == QMessageBox.No:
                 print(f"[UI] User chose to start from beginning, removing high32 progress file")
                 if os.path.exists(progress_file):
                     os.remove(progress_file)
+                # Fresh start: clear leftover results and the progress bar
+                self.high32_results_list.clear()
+                self.high32_results.clear()
+                self.high32_progress.reset()
+            else:
+                # Cancel / window close: abort the start entirely
+                print(f"[UI] User cancelled, not starting")
+                return
         
         self.biome_list.set_enabled(False)
         self.lcg_structure_list.set_enabled(False)
         self.set_high32_settings_enabled(False)
         self.set_high32_inputs_enabled(False)
-        
+
+        # Get optional Java LCG structures (for phase 2 acceleration)
+        lcg_structures = self.lcg_structure_list.get_structures()
+
         self.start_high32_btn.setEnabled(False)
-        self.pause_high32_btn.setEnabled(True)
+        # Java LCG mode cannot be paused (the LCG verify loops only honor
+        # stop), so disable the pause button upfront with a tooltip.
+        self.using_lcg = bool(lcg_structures)
+        self.pause_high32_btn.setEnabled(not self.using_lcg)
+        self.pause_high32_btn.setToolTip(
+            lang_manager.get("lcg_pause_unavailable") if self.using_lcg else "")
         self.restart_high32_btn.setEnabled(True)
-        
+
         self.start_low32_btn.setEnabled(False)
         self.pause_low32_btn.setEnabled(False)
         self.restart_low32_btn.setEnabled(True)
-        
+
         # Get user-specified process count
         process_count = self.high32_process_count_input.value()
-        
-        # Get optional Java LCG structures (for phase 2 acceleration)
-        lcg_structures = self.lcg_structure_list.get_structures()
 
         self.high32_worker = High32Worker(low32_value, biomes, start, end, original_start=original_start, mc_version=self.mc_version_combo.currentData(), process_count=process_count, lcg_structures=lcg_structures)
         self.high32_worker.progress_updated.connect(self.update_high32_progress)
@@ -614,22 +749,52 @@ class MainWindow(QMainWindow):
     
     def pause_high32_cracking(self):
         if self.high32_worker:
+            if getattr(self, "using_lcg", False):
+                # LCG verify loops ignore pause; the button is disabled but
+                # guard here too (e.g. stale state after phase switch).
+                return
             text = self.pause_high32_btn.text()
             if text == lang_manager.get("pause"):
                 self.high32_worker.pause()
-                self.pause_high32_btn.setText(lang_manager.get("continue"))
-                self.set_high32_inputs_enabled(True)
-                self.start_low32_btn.setEnabled(True)
-                self.restart_low32_btn.setEnabled(True)
-                self.high32_status_label.setText(lang_manager.get("cracking_paused"))
+                # The core only pauses at its next checkpoint (the current
+                # batch/sample/estimate chunk must finish first), so show an
+                # in-between state until the core reports it is paused.
+                self.pause_high32_btn.setText(lang_manager.get("pausing"))
+                if self._pause_poll is None:
+                    self._pause_poll = QTimer(self)
+                    self._pause_poll.timeout.connect(self._poll_high32_pause)
+                self._pause_poll.start(150)
             else:
+                self._stop_pause_poll()
                 self.high32_worker.resume()
                 self.pause_high32_btn.setText(lang_manager.get("pause"))
                 self.set_high32_inputs_enabled(False)
                 self.start_low32_btn.setEnabled(False)
                 self.restart_low32_btn.setEnabled(False)
                 self.high32_status_label.setText(lang_manager.get("cracking_resumed"))
-    
+
+    def _poll_high32_pause(self):
+        # Safety net: any state reset that changes the button text ends polling
+        if self.pause_high32_btn.text() != lang_manager.get("pausing"):
+            self._stop_pause_poll()
+            return
+        worker = self.high32_worker
+        if worker is None or worker.stop_event.is_set():
+            self._stop_pause_poll()
+            return
+        if worker.control.is_paused():
+            # Pause took effect in the core: show "continue" and unlock inputs
+            self._stop_pause_poll()
+            self.pause_high32_btn.setText(lang_manager.get("continue"))
+            self.set_high32_inputs_enabled(True)
+            self.start_low32_btn.setEnabled(True)
+            self.restart_low32_btn.setEnabled(True)
+            self.high32_status_label.setText(lang_manager.get("cracking_paused"))
+
+    def _stop_pause_poll(self):
+        if self._pause_poll is not None:
+            self._pause_poll.stop()
+
     def restart_high32_cracking(self):
         reply = QMessageBox.question(
             self, lang_manager.get("confirm"),
@@ -639,7 +804,15 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.Yes:
             if self.high32_worker:
                 self.high32_worker.stop()
+                # Detach stale signals: the QThread may linger until the core
+                # notices the stop request (e.g. mid-candidate LCG verify),
+                # and its events must not repopulate the freshly reset UI.
+                try:
+                    self.high32_worker.disconnect()
+                except TypeError:
+                    pass
                 self.high32_worker = None
+            self._stop_pause_poll()
             
             progress_high32_file = os.path.join(get_base_path(), "progress_high32.json")
             if os.path.exists(progress_high32_file):
@@ -730,6 +903,7 @@ class MainWindow(QMainWindow):
         self.low32_status_label.setText(current_text + "\n" + hint)
 
     def low32_finished(self, results):
+        self._stop_low32_pause_poll()
         self.start_low32_btn.setEnabled(True)
         self.pause_low32_btn.setEnabled(False)
         self.pause_low32_btn.setText(lang_manager.get("pause"))
@@ -755,9 +929,11 @@ class MainWindow(QMainWindow):
             QApplication.beep()
     
     def high32_finished(self, results):
+        self._stop_pause_poll()
         self.start_high32_btn.setEnabled(True)
         self.pause_high32_btn.setEnabled(False)
         self.pause_high32_btn.setText(lang_manager.get("pause"))
+        self.pause_high32_btn.setToolTip("")
         self.restart_high32_btn.setEnabled(True)
         
         self.start_low32_btn.setEnabled(True)
@@ -915,7 +1091,7 @@ class MainWindow(QMainWindow):
     def show_about(self):
         QMessageBox.about(
             self, lang_manager.get("about_title"),
-            f"MCBE Seed Cracker v1.4.1\n\n{lang_manager.get('about_text')}"
+            f"MCBE Seed Cracker v1.5.0\n\n{lang_manager.get('about_text')}"
         )
     
     def copy_low32_seed(self, item):
@@ -1038,6 +1214,7 @@ class MainWindow(QMainWindow):
             "high32_start_value": self.high32_start_input.text(),
             "high32_end_value": self.high32_end_input.text(),
             "mc_version": self.mc_version_combo.currentData(),  # Save version data instead of display text
+            "low32_mc_version": self.low32_version_combo.currentData(),
             "low32_process_count": self.low32_process_count_input.value(),
             "high32_process_count": self.high32_process_count_input.value()
         }
@@ -1056,6 +1233,16 @@ class MainWindow(QMainWindow):
                 with open(session_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                 
+                # Apply the low32 version tier BEFORE restoring structures so
+                # legacy entries are not silently dropped by set_version
+                if "low32_mc_version" in data:
+                    idx = self.low32_version_combo.findData(data["low32_mc_version"])
+                    if idx >= 0:
+                        self.low32_version_combo.blockSignals(True)
+                        self.low32_version_combo.setCurrentIndex(idx)
+                        self.low32_version_combo.blockSignals(False)
+                        self.structure_list.set_version(data["low32_mc_version"])
+
                 if "structures" in data:
                     self.structure_list.structures = data["structures"]
                     self.structure_list.update_table()

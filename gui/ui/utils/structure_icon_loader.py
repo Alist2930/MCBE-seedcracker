@@ -29,6 +29,14 @@ STRUCTURE_COLORS = {
     "abandoned_camp": (160, 120, 60),
     "desert_well": (216, 196, 144),
     "amethyst_geode": (135, 90, 191),
+    "mineshaft": (120, 88, 60),
+    # 1.16-1.17 legacy variants reuse the modern colors
+    "village_116": (141, 179, 96),
+    "ocean_ruins_116": (96, 128, 176),
+    "shipwreck_116": (160, 128, 80),
+    "geode_117": (135, 90, 191),
+    # 1.11-1.15 legacy nether fortress reuses the modern color
+    "fortress_114": (112, 48, 48),
 }
 
 STRUCTURE_ICON_FILES = {
@@ -53,6 +61,14 @@ STRUCTURE_ICON_FILES = {
     "abandoned_camp": "abandoned-camp.png",
     "desert_well": "desert-well.png",
     "amethyst_geode": "amethyst-geode.png",
+    "mineshaft": "mineshaft.png",
+    # 1.16-1.17 legacy variants reuse the modern icon files
+    "village_116": "village.png",
+    "ocean_ruins_116": "ocean-ruins.png",
+    "shipwreck_116": "shipwreck.png",
+    "geode_117": "amethyst-geode.png",
+    # 1.11-1.15 legacy nether fortress reuses the modern icon file
+    "fortress_114": "nether-fortress.png",
 }
 
 

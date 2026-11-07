@@ -274,7 +274,7 @@ __kernel void crack_low32_grid_kernel(
     }
 }
 
-/* ===== Special decoration structures (desert well / amethyst geode) =====
+/* ===== Special structures (desert well / amethyst geode / mineshaft) =====
  *
  * Decoration RNG (verified against a real seed, docs/special_structures_test.c):
  *   a = MT(w) out0 >> 1, b = MT(w) out1 >> 1 (fork next());
@@ -283,14 +283,26 @@ __kernel void crack_low32_grid_kernel(
  *   nextInt(n) = raw MT(ds) output % n (no shift).
  * Desert Well: nextInt(500)==0, first nextInt(16) is dz, second is dx.
  * Amethyst Geode (1.18+): nextInt(24)==0, anchor fixed at chunk corner+(4,4).
+ *
+ * Mineshaft (carver RNG, finders.c getMineshafts mc >= 1.11, verified against
+ * real seed 18998457957, docs/mineshaft_test.c):
+ *   carver = (cx*a) ^ (cz*b) ^ w;         (plain a/b, XOR of products)
+ *   MT(carver): skipNextN(1); nextFloat() < 0.004; nextInt(80) < max(|cx|,|cz|)
+ *   nextFloat() = (float)(out * 2^-32); 0.004*2^32 = 17179869.184 and the
+ *   float rounding pins the exact integer threshold 17179870U. The anchor is
+ *   the start-room chunk (room at cx*16+2, viewer icon at cx*16+8).
  */
 
 #define SP_WELL 0
 #define SP_GEODE 1
+#define SP_MINESHAFT 2
+#define SP_GEODE_117 3              // 1.17 amethyst geode (rarity 53)
+#define SP_FORTRESS_114 4           // 1.11-1.15 nether fortress (XOR seed, 1/3 gate)
 #define SP_WELL_SALT 3134482480U   /* (uint32_t)(-1160484816) */
 #define SP_WELL_RARITY 500U
 #define SP_GEODE_SALT 1974035328U
-#define SP_GEODE_RARITY 24U
+#define SP_GEODE_RARITY 24U        // 1.18+
+#define SP_GEODE_RARITY_117 53U    // 1.17
 
 // First two MT(w) outputs >> 1, shared by all special checks of one seed
 void compute_deco_ab(uint w, uint *a_out, uint *b_out)
@@ -367,8 +379,8 @@ int check_special_well(uint ds, int dx, int dz)
     return 1;
 }
 
-// Amethyst Geode (1.18+): nextInt(24)==0
-int check_special_geode(uint ds)
+// Amethyst Geode: nextInt(rarity)==0 (24 = 1.18+, 53 = 1.17)
+int check_special_geode(uint ds, uint rarity)
 {
     uint m_prev = ds;
     uint m_1 = 0, m_397 = 0;
@@ -387,7 +399,94 @@ int check_special_geode(uint ds)
     uint val0 = m_397 ^ (y0 >> 1);
     if (y0 & 1) val0 ^= MT_MAGIC;
 
-    return (mt_temper(val0) % SP_GEODE_RARITY) == 0;
+    return (mt_temper(val0) % rarity) == 0;
+}
+
+// Mineshaft (carver RNG): MT(carver) out1 -> nextFloat() < 0.004, out2 ->
+// nextInt(80) < max(|cx|, |cz|). Output 0 is consumed by skipNextN(1).
+int check_special_mineshaft(uint w, int cx, int cz, uint a, uint b)
+{
+    uint carver = ((uint)cx * a) ^ ((uint)cz * b) ^ w;
+
+    // Partial init of MT(carver): m[1..399]; outputs 1,2 need m[398], m[399]
+    uint m_prev = carver;
+    uint m_1 = 0, m_2 = 0, m_3 = 0, m_398 = 0, m_399 = 0;
+
+    for (int i = 1; i < 400; i++)
+    {
+        uint m_curr = (0x6c078965U * (m_prev ^ (m_prev >> 30)) + (uint)i) & 0xFFFFFFFFU;
+
+        if (i == 1) m_1 = m_curr;
+        else if (i == 2) m_2 = m_curr;
+        else if (i == 3) m_3 = m_curr;
+        else if (i == 398) m_398 = m_curr;
+        else if (i == 399) m_399 = m_curr;
+
+        m_prev = m_curr;
+    }
+
+    // out1: nextFloat() < 0.004 <=> raw output < 17179870U
+    uint y1 = (m_1 & MT_UPPER_MASK) | (m_2 & MT_LOWER_MASK);
+    uint val1 = m_398 ^ (y1 >> 1);
+    if (y1 & 1) val1 ^= MT_MAGIC;
+    if (mt_temper(val1) >= 17179870U) return 0;
+
+    // out2: nextInt(80) < max(|cx|, |cz|) (distance probability, caps at 80)
+    uint y2 = (m_2 & MT_UPPER_MASK) | (m_3 & MT_LOWER_MASK);
+    uint val2 = m_399 ^ (y2 >> 1);
+    if (y2 & 1) val2 ^= MT_MAGIC;
+    int d = abs(cx) > abs(cz) ? abs(cx) : abs(cz);
+    return (mt_temper(val2) % 80U) < (uint)d;
+}
+
+// Nether Fortress 1.11-1.15 (s_fortress_114, fork finders.c L51/L263-273;
+// verified 6/6 exact against seed 1818588773, docs/fortress_114_test.py):
+//   seed_f = (regX ^ (regZ << 4)) ^ w;
+//   MT(seed_f): skipNextN(1) consumes out0; out1 % 3 == 0 (1/3 spawn gate);
+//   out2 % 8 = r_x; out3 % 8 = r_z. Anchor chunk = region*16 + 4 + r;
+//   start block = anchor_chunk * 16 + 11.
+// seed_base = (regX ^ (regZ << 4)) is precomputed by the host (per region
+// candidate) and XOR-ed with the world seed here.
+int check_special_fortress_114(uint seed_base, uint w, uint r_x, uint r_z)
+{
+    uint seed_f = seed_base ^ w;
+
+    // Partial init of MT(seed_f): m[1..400]; outputs 1,2,3 need m[398..400]
+    uint m_prev = seed_f;
+    uint m_1 = 0, m_2 = 0, m_3 = 0, m_4 = 0, m_398 = 0, m_399 = 0, m_400 = 0;
+
+    for (int i = 1; i < 401; i++)
+    {
+        uint m_curr = (0x6c078965U * (m_prev ^ (m_prev >> 30)) + (uint)i) & 0xFFFFFFFFU;
+
+        if (i == 1) m_1 = m_curr;
+        else if (i == 2) m_2 = m_curr;
+        else if (i == 3) m_3 = m_curr;
+        else if (i == 4) m_4 = m_curr;
+        else if (i == 398) m_398 = m_curr;
+        else if (i == 399) m_399 = m_curr;
+        else if (i == 400) m_400 = m_curr;
+
+        m_prev = m_curr;
+    }
+
+    // out1: gate nextInt(3) != 0
+    uint y1 = (m_1 & MT_UPPER_MASK) | (m_2 & MT_LOWER_MASK);
+    uint val1 = m_398 ^ (y1 >> 1);
+    if (y1 & 1) val1 ^= MT_MAGIC;
+    if ((mt_temper(val1) % 3U) != 0) return 0;
+
+    // out2: nextInt(8) = r_x
+    uint y2 = (m_2 & MT_UPPER_MASK) | (m_3 & MT_LOWER_MASK);
+    uint val2 = m_399 ^ (y2 >> 1);
+    if (y2 & 1) val2 ^= MT_MAGIC;
+    if ((mt_temper(val2) % 8U) != r_x) return 0;
+
+    // out3: nextInt(8) = r_z
+    uint y3 = (m_3 & MT_UPPER_MASK) | (m_4 & MT_LOWER_MASK);
+    uint val3 = m_400 ^ (y3 >> 1);
+    if (y3 & 1) val3 ^= MT_MAGIC;
+    return (mt_temper(val3) % 8U) == r_z;
 }
 
 /**
@@ -411,7 +510,7 @@ __kernel void crack_low32_grid_special_kernel(
     __global const int *spread_type,    // [num_structures]
     const uint num_structures,
     const uint num_offsets,
-    __global const int *sp_type,        // [num_special] 0=well, 1=geode
+    __global const int *sp_type,        // [num_special] 0=well, 1=geode, 2=mineshaft, 3=geode 1.17, 4=fortress 1.11-1.15
     __global const int *sp_cx,          // [num_special]
     __global const int *sp_cz,          // [num_special]
     __global const int *sp_dx,          // [num_special]
@@ -461,24 +560,47 @@ __kernel void crack_low32_grid_special_kernel(
             }
         }
 
-        // Special decoration structures (a/b computed once per seed)
+        // Special structures (a/b computed lazily; fortress_114 does not
+        // need it, so a fortress-only scan skips the 400-step init)
         if (all_match && num_special > 0)
         {
-            uint a, b;
-            compute_deco_ab(seed, &a, &b);
+            uint a = 0, b = 0;
+            int ab_ready = 0;
             for (uint j = 0; j < num_special && all_match; j++)
             {
-                if (sp_type[j] == SP_WELL)
+                if (sp_type[j] == SP_FORTRESS_114)
                 {
-                    uint ds = deco_seed(seed, sp_cx[j], sp_cz[j], SP_WELL_SALT, a, b);
-                    if (!check_special_well(ds, sp_dx[j], sp_dz[j]))
+                    if (!check_special_fortress_114((uint)sp_cx[j], seed,
+                                                    (uint)sp_dx[j], (uint)sp_dz[j]))
                         all_match = 0;
                 }
                 else
                 {
-                    uint ds = deco_seed(seed, sp_cx[j], sp_cz[j], SP_GEODE_SALT, a, b);
-                    if (!check_special_geode(ds))
-                        all_match = 0;
+                    if (!ab_ready)
+                    {
+                        compute_deco_ab(seed, &a, &b);
+                        ab_ready = 1;
+                    }
+                    if (sp_type[j] == SP_WELL)
+                    {
+                        uint ds = deco_seed(seed, sp_cx[j], sp_cz[j], SP_WELL_SALT, a, b);
+                        if (!check_special_well(ds, sp_dx[j], sp_dz[j]))
+                            all_match = 0;
+                    }
+                    else if (sp_type[j] == SP_MINESHAFT)
+                    {
+                        if (!check_special_mineshaft(seed, sp_cx[j], sp_cz[j], a, b))
+                            all_match = 0;
+                    }
+                    else
+                    {
+                        uint ds = deco_seed(seed, sp_cx[j], sp_cz[j], SP_GEODE_SALT, a, b);
+                        uint rarity = (sp_type[j] == SP_GEODE_117)
+                                          ? SP_GEODE_RARITY_117
+                                          : SP_GEODE_RARITY;
+                        if (!check_special_geode(ds, rarity))
+                            all_match = 0;
+                    }
                 }
             }
         }

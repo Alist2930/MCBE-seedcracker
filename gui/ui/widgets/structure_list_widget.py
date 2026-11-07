@@ -11,6 +11,7 @@ import json
 import os
 from ..utils.language_manager import lang_manager
 from ..utils.structure_icon_loader import structure_icon_loader
+from ..utils.version_config import structure_supported
 
 
 class StructureListWidget(QWidget):
@@ -23,29 +24,53 @@ class StructureListWidget(QWidget):
         super().__init__()
         self.structures = []
         self.rng_type_filter = rng_type_filter
-        self.structure_data = self.load_structure_data()
+        self.version_key = "1.18+"  # default tier (legacy: "1.16-1.17")
+        self.raw_structure_data = self._load_raw_structure_data()
+        self.structure_data = self.apply_filters(self.raw_structure_data)
         self.init_ui()
-    
-    def load_structure_data(self):
+
+    def _load_raw_structure_data(self):
         data_file = os.path.join(
             os.path.dirname(__file__), "..", "data", "structures.json"
         )
         if os.path.exists(data_file):
             with open(data_file, 'r', encoding='utf-8') as f:
-                raw = json.load(f)
-        else:
-            raw = {
-                "desert_temple": {"name_zh": "沙漠神殿", "name_en": "Desert Temple", "id": 1},
-                "swamp_hut": {"name_zh": "女巫屋", "name_en": "Swamp Hut", "id": 2},
-                "jungle_temple": {"name_zh": "丛林神庙", "name_en": "Jungle Temple", "id": 3},
-                "ocean_monument": {"name_zh": "海底神殿", "name_en": "Ocean Monument", "id": 4},
-                "end_city": {"name_zh": "末地城", "name_en": "End City", "id": 5}
-            }
-        # Filter by rng_type if specified (default rng_type is "mt19937")
+                return json.load(f)
+        return {
+            "desert_temple": {"name_zh": "沙漠神殿", "name_en": "Desert Temple", "id": 1},
+            "swamp_hut": {"name_zh": "女巫屋", "name_en": "Swamp Hut", "id": 2},
+            "jungle_temple": {"name_zh": "丛林神庙", "name_en": "Jungle Temple", "id": 3},
+            "ocean_monument": {"name_zh": "海底神殿", "name_en": "Ocean Monument", "id": 4},
+            "end_city": {"name_zh": "末地城", "name_en": "End City", "id": 5}
+        }
+
+    def load_structure_data(self):
+        return self.apply_filters(self.raw_structure_data)
+
+    def apply_filters(self, raw):
+        """Filter raw registry by rng_type and the current version tier."""
         if self.rng_type_filter is None:
-            return raw
-        return {k: v for k, v in raw.items()
-                if v.get('rng_type', 'mt19937') == self.rng_type_filter}
+            filtered = raw
+        else:
+            filtered = {k: v for k, v in raw.items()
+                        if v.get('rng_type', 'mt19937') == self.rng_type_filter}
+        if self.version_key is not None:
+            filtered = {k: v for k, v in filtered.items()
+                        if structure_supported(v, self.version_key)}
+        return filtered
+
+    def set_version(self, version_key):
+        """Switch the version tier.
+
+        Only refreshes the add-structure dialog options for the new tier;
+        existing samples are NOT removed here (main_window handles mapping
+        and the warning/rollback flow). Returns the list of currently added
+        structures that are NOT supported in the new tier.
+        """
+        self.version_key = version_key
+        self.structure_data = self.load_structure_data()
+        return [s["type"] for s in self.structures
+                if s["type"] not in self.structure_data]
     
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -141,19 +166,24 @@ class StructureListWidget(QWidget):
     def update_table(self):
         self.table.setRowCount(len(self.structures))
         for i, structure in enumerate(self.structures):
-            structure_info = self.structure_data.get(structure["type"], {})
-            
+            # Display names: prefer the tier-filtered data, fall back to the
+            # full registry so mapped legacy variants never show raw keys
+            structure_info = self.structure_data.get(structure["type"]) \
+                or self.raw_structure_data.get(structure["type"]) or {}
+            name_zh = structure_info.get('name_zh') or structure["type"]
+            name_en = structure_info.get('name_en') or structure["type"]
+
             if lang_manager.language == "zh_CN":
-                name = f"{structure_info.get('name_zh', structure['type'])} ({structure_info.get('name_en', '')})"
+                name = f"{name_zh} ({name_en})" if name_en != structure["type"] else name_zh
             else:
-                name = structure_info.get('name_en', structure['type'])
-            
+                name = name_en
+
             item = QTableWidgetItem(name)
-            
+
             icon = structure_icon_loader.get_icon(structure["type"])
             if icon:
                 item.setIcon(icon)
-            
+
             self.table.setItem(i, 0, item)
             self.table.setItem(i, 1, QTableWidgetItem(str(structure["x"])))
             self.table.setItem(i, 2, QTableWidgetItem(str(structure["z"])))
